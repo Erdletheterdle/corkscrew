@@ -251,8 +251,9 @@ fn cmd_create(name: &str) -> Res<i32> {
     }
     let b = Bottle { name: name.to_string(), dir, conf: BTreeMap::from([
         ("engine".to_string(), DEFAULT_ENGINE.to_string()),
-        // Wine's built-in d3d11 can't start most games here; DXMT can.
-        ("renderer".to_string(), "dxmt".to_string()),
+        // Wine's built-in d3d11 can't start most games here. D3DMetal covers
+        // DirectX 11 and 12; DXMT is the open-source DirectX 11 alternative.
+        ("renderer".to_string(), "d3dmetal".to_string()),
     ]) };
     b.save()?;
     println!("created {}", b.dir.display());
