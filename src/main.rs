@@ -17,7 +17,7 @@ use std::process::{exit, Command, Stdio};
 // (Sikarugir issue #295); 10.0_8 works.
 const DEFAULT_ENGINE: &str = "sikarugir-10.0_8";
 const STEAM_EXE: &str = "drive_c/Program Files (x86)/Steam/steam.exe";
-/// DLLs each renderer replaces in the bottle.
+/// Renderers, with the DLLs corkscrew 0.1 used to copy into the bottle.
 const RENDERERS: &[(&str, &[&str])] = &[
     ("dxmt", &["d3d11.dll", "d3d10core.dll", "dxgi.dll"]),
     ("dxvk", &["d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"]),
@@ -134,16 +134,13 @@ fn wine_env(prefix: &Path, conf: &BTreeMap<String, String>, contents: &Path) -> 
     if get("msync", "on") == "on" {
         env.push(("WINEMSYNC".to_string(), "1".to_string()));
     }
+    // Sikarugir's Wine loads a renderer when its own variable points at the
+    // renderer's `wine` folder. Plain WINEDLLPATH + WINEDLLOVERRIDES does not
+    // work with this build: it keeps loading Wine's built-in d3d11.
     let renderer = get("renderer", "wined3d");
-    let mut overrides: Vec<String> = Vec::new();
-    if let Some((_, dlls)) = RENDERERS.iter().find(|(n, _)| *n == renderer) {
-        let names: Vec<&str> = dlls.iter().map(|d| d.trim_end_matches(".dll")).collect();
-        overrides.push(format!("{}=n,b", names.join(",")));
+    if RENDERERS.iter().any(|(n, _)| *n == renderer) {
         let wine_dir = contents.join("SharedSupport/renderer").join(&renderer).join("wine");
-        env.push(("WINEDLLPATH".to_string(), wine_dir.display().to_string()));
-    }
-    if !overrides.is_empty() {
-        env.push(("WINEDLLOVERRIDES".to_string(), overrides.join(";")));
+        env.push((format!("WINEDLLPATH_{}", renderer.to_uppercase()), wine_dir.display().to_string()));
     }
     for (k, v) in conf {
         if let Some(name) = k.strip_prefix("env.") {
@@ -170,40 +167,22 @@ fn run_wait(mut c: Command) -> Res<i32> {
 
 // ---- renderers -------------------------------------------------------------
 
-/// Put the renderer's DLLs into the bottle (keeping Wine's own as backups), or
-/// put Wine's own back for "wined3d".
+/// Check the renderer exists, and undo the DLL swap that corkscrew 0.1 did
+/// (it copied renderer DLLs into the bottle and kept Wine's as backups).
 fn apply_renderer(b: &Bottle, renderer: &str) -> Res<()> {
-    let contents = template_contents()?;
-    let pairs = [("x86_64-windows", "system32"), ("i386-windows", "syswow64")];
-    let all: Vec<&str> = RENDERERS.iter().flat_map(|(_, d)| d.iter().copied()).collect();
-    for (_, sysdir) in pairs {
+    for sysdir in ["system32", "syswow64"] {
         let sys = b.dir.join("drive_c/windows").join(sysdir);
-        for dll in &all {
+        for dll in RENDERERS.iter().flat_map(|(_, d)| d.iter()) {
             let bak = sys.join(format!("{dll}.{BAK}"));
             if bak.is_file() {
                 fs::rename(&bak, sys.join(dll)).map_err(|e| e.to_string())?;
             }
         }
     }
-    let Some((_, dlls)) = RENDERERS.iter().find(|(n, _)| *n == renderer) else {
-        return Ok(());
-    };
-    let src_root = contents.join("SharedSupport/renderer").join(renderer).join("wine");
-    if !src_root.join("x86_64-windows").is_dir() {
-        return Err(format!("renderer '{renderer}' isn't in the helper bundle"));
-    }
-    for (arch, sysdir) in pairs {
-        let sys = b.dir.join("drive_c/windows").join(sysdir);
-        for dll in *dlls {
-            let src = src_root.join(arch).join(dll);
-            if !src.is_file() || !sys.is_dir() {
-                continue;
-            }
-            let dst = sys.join(dll);
-            if dst.is_file() {
-                fs::rename(&dst, sys.join(format!("{dll}.{BAK}"))).map_err(|e| e.to_string())?;
-            }
-            fs::copy(&src, &dst).map_err(|e| format!("copy {}: {e}", src.display()))?;
+    if renderer != "wined3d" {
+        let dir = template_contents()?.join("SharedSupport/renderer").join(renderer).join("wine/x86_64-windows");
+        if !dir.is_dir() {
+            return Err(format!("renderer '{renderer}' isn't in the helper bundle"));
         }
     }
     Ok(())
@@ -422,13 +401,12 @@ mod tests {
         let conf = parse_conf("renderer=dxmt\nmsync=off\nenv.DXMT_LOG_LEVEL=none\n");
         let env: BTreeMap<_, _> = wine_env(Path::new("/b"), &conf, Path::new("/t")).into_iter().collect();
         assert_eq!(env["WINEPREFIX"], "/b");
-        assert_eq!(env["WINEDLLPATH"], "/t/SharedSupport/renderer/dxmt/wine");
-        assert_eq!(env["WINEDLLOVERRIDES"], "d3d11,d3d10core,dxgi=n,b");
+        assert_eq!(env["WINEDLLPATH_DXMT"], "/t/SharedSupport/renderer/dxmt/wine");
+        assert!(!env.contains_key("WINEDLLOVERRIDES"));
         assert_eq!(env["DXMT_LOG_LEVEL"], "none");
         assert!(!env.contains_key("WINEMSYNC"));
         let plain: BTreeMap<_, _> = wine_env(Path::new("/b"), &BTreeMap::new(), Path::new("/t")).into_iter().collect();
         assert_eq!(plain["WINEMSYNC"], "1");
-        assert!(!plain.contains_key("WINEDLLPATH"));
-        assert!(!plain.contains_key("WINEDLLOVERRIDES"));
+        assert!(!plain.keys().any(|k| k.starts_with("WINEDLLPATH")));
     }
 }
