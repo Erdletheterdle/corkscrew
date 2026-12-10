@@ -13,7 +13,7 @@ It drives Sikarugir's free Wine build and helper libraries; it does not bundle t
     corkscrew launch NAME APPID         start one game (starts Steam if needed)
     corkscrew shortcut NAME APPID       make ~/Applications/<Game>.app for one game
     corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
-                                        engine, steam_args, env.NAME
+                                        engine, steam_args, env.NAME, exe.APPID, args.APPID
     corkscrew kill NAME
 
 Everything lives under `~/Library/Application Support/Corkscrew`:
@@ -30,8 +30,9 @@ Everything lives under `~/Library/Application Support/Corkscrew`:
 
 Needs Rosetta 2. Build: `cargo build --release`; tests: `cargo test`.
 
-Not done yet: a window, downloading
-the pieces itself.
+Not done yet: a window, downloading the pieces itself.
+
+corkscrew does not include or distribute Wine, Steam or Apple's D3DMetal.
 
 ## Games whose launcher fails
 
