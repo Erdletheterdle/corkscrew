@@ -407,7 +407,7 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
 
 /// A file-name-safe version of a game's name.
 fn app_file_name(game: &str) -> String {
-    let clean: String = game.chars().map(|c| if c.is_alphanumeric() || " -_.'&!".contains(c) { c } else { ' ' }).collect();
+    let clean: String = game.chars().map(|c| if c.is_alphanumeric() || " -_.,'&!".contains(c) { c } else { ' ' }).collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     let clean = clean.trim_matches(|c| c == '.' || c == ' ').to_string();
     if clean.is_empty() { "Game".to_string() } else { clean }
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn shortcut_names() {
-        assert_eq!(app_file_name("Warhammer 40,000: Boltgun 2"), "Warhammer 40 000 Boltgun 2");
+        assert_eq!(app_file_name("Warhammer 40,000: Boltgun 2"), "Warhammer 40,000 Boltgun 2");
         assert_eq!(app_file_name("a/b\\c"), "a b c");
         assert_eq!(app_file_name("../.."), "Game");
         assert_eq!(xml_escape("Tom & <Jerry>"), "Tom &amp; &lt;Jerry&gt;");
