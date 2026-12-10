@@ -32,3 +32,11 @@ Needs Rosetta 2. Build: `cargo build --release`; tests: `cargo test`.
 
 Not done yet: a window, downloading
 the pieces itself.
+
+## Games whose launcher fails
+
+Some games start through a small launcher program that fails under Wine
+(Unreal's runtime check is one) while the game itself runs. Point the game at
+its real program and `launch` and shortcuts use that, with Steam started first:
+
+    corkscrew set games exe.3115160 'C:\Program Files (x86)\Steam\steamapps\common\Boltgun2\Boltgun2\Binaries\Win64\Boltgun2-Win64-Shipping.exe'

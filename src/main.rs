@@ -302,7 +302,13 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
         }
         k if k.starts_with("env.") && k.len() > 4 => {}
         "steam_args" => {}
-        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME".into()),
+        k if k.strip_prefix("exe.").is_some_and(valid_appid) => {
+            let unix = win_to_unix(&b.dir, value).ok_or("the program must be a path on the bottle's C: drive, e.g. C:\\Games\\x.exe")?;
+            if !unix.is_file() {
+                return Err(format!("no such program in '{name}': {value}"));
+            }
+        }
+        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME, exe.APPID".into()),
     }
     b.conf.insert(key.to_string(), value.to_string());
     b.save()?;
@@ -395,11 +401,59 @@ fn cmd_games(name: &str) -> Res<i32> {
     Ok(0)
 }
 
+/// The file in the bottle that a `C:\...` Windows path names.
+fn win_to_unix(bottle: &Path, win: &str) -> Option<PathBuf> {
+    let rest = win.strip_prefix("C:\\").or_else(|| win.strip_prefix("c:\\"))?;
+    if rest.is_empty() || rest.split('\\').any(|part| part.is_empty() || part == "..") {
+        return None;
+    }
+    Some(rest.split('\\').fold(bottle.join("drive_c"), |p, part| p.join(part)))
+}
+
+fn steam_running(b: &Bottle) -> bool {
+    let steam = b.dir.join(STEAM_EXE).display().to_string();
+    Command::new("pgrep").arg("-f").arg(&steam).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Start a game's own program instead of asking Steam to start it. Some games'
+/// launcher programs fail under Wine (a runtime check, a web launcher) while
+/// the game itself runs. Steam has to be up first so the game finds its owner.
+fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
+    let exe = win_to_unix(&b.dir, win_exe).filter(|p| p.is_file()).ok_or(format!("exe.{appid} isn't a program in '{}': {win_exe}", b.name))?;
+    if !steam_running(b) {
+        start_steam(b, &["-silent".to_string()])?;
+        // Steam needs to sign in before a game can ask it who owns it.
+        let ready = b.dir.join(STEAM_EXE).with_file_name("logs/steamui_login.txt");
+        let before = fs::metadata(&ready).and_then(|m| m.modified()).ok();
+        for _ in 0..120 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            if fs::metadata(&ready).and_then(|m| m.modified()).ok() != before {
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(8));
+    }
+    let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
+    let mut c = wine_cmd(&b.engine(), &b.dir, &b.conf, "wine")?;
+    c.arg(&exe).env("SteamAppId", appid).env("SteamGameId", appid);
+    if let Some(dir) = exe.parent() {
+        c.current_dir(dir);
+    }
+    c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
+    c.spawn().map_err(|e| format!("couldn't start {win_exe}: {e}"))?;
+    Ok(())
+}
+
 fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
     if !valid_appid(appid) {
         return Err(format!("'{appid}' isn't a Steam app id (see: corkscrew games {name})"));
     }
     let b = Bottle::open(name)?;
+    if let Some(exe) = b.conf.get(&format!("exe.{appid}")) {
+        launch_direct(&b, appid, exe)?;
+        println!("launching app {appid} in '{name}' from {exe}");
+        return Ok(0);
+    }
     start_steam(&b, &["-applaunch".to_string(), appid.to_string()])?;
     println!("launching app {appid} in '{name}'");
     Ok(0)
@@ -467,7 +521,8 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew launch NAME APPID           start one game (starts Steam if needed)
   corkscrew shortcut NAME APPID         make ~/Applications/<Game>.app for one game
   corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
-                                        engine, steam_args, env.NAME
+                                        engine, steam_args, env.NAME,
+                                        exe.APPID (start that game from this program)
   corkscrew kill NAME                   stop everything running in a bottle";
 
 fn main() {
@@ -557,5 +612,14 @@ mod tests {
         let plain: BTreeMap<_, _> = wine_env(Path::new("/b"), &BTreeMap::new(), Path::new("/t")).into_iter().collect();
         assert_eq!(plain["WINEMSYNC"], "1");
         assert!(!plain.keys().any(|k| k.starts_with("WINEDLLPATH")));
+    }
+
+    #[test]
+    fn windows_paths() {
+        let b = Path::new("/b");
+        assert_eq!(win_to_unix(b, "C:\\Games\\My Game\\x.exe"), Some(PathBuf::from("/b/drive_c/Games/My Game/x.exe")));
+        for bad in ["Z:\\x.exe", "C:\\..\\x.exe", "C:\\a\\\\x.exe", "x.exe", "C:\\"] {
+            assert_eq!(win_to_unix(b, bad), None, "{bad}");
+        }
     }
 }
