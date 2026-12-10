@@ -21,6 +21,10 @@ const STEAM_EXE: &str = "drive_c/Program Files (x86)/Steam/steam.exe";
 const RENDERERS: &[(&str, &[&str])] = &[
     ("dxmt", &["d3d11.dll", "d3d10core.dll", "dxgi.dll"]),
     ("dxvk", &["d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll"]),
+    // Apple's D3DMetal (Game Porting Toolkit): DirectX 11 and 12. Corkscrew
+    // uses the copy in the helper bundle and never ships it. Apple's licence
+    // covers evaluating games on Apple hardware and non-commercial distribution.
+    ("d3dmetal", &[]),
 ];
 const BAK: &str = "corkscrew-bak";
 
@@ -120,9 +124,15 @@ fn parse_conf(text: &str) -> BTreeMap<String, String> {
 fn wine_env(prefix: &Path, conf: &BTreeMap<String, String>, contents: &Path) -> Vec<(String, String)> {
     let get = |k: &str, d: &str| conf.get(k).cloned().unwrap_or_else(|| d.to_string());
     let fw = contents.join("Frameworks");
+    let renderer = get("renderer", "wined3d");
+    let renderer_dir = contents.join("SharedSupport/renderer").join(&renderer);
+    let mut lib_path = format!("{}:/usr/lib", fw.display());
+    if renderer == "d3dmetal" {
+        lib_path = format!("{}:{lib_path}", renderer_dir.join("external").display());
+    }
     let mut env = vec![
         ("WINEPREFIX".to_string(), prefix.display().to_string()),
-        ("DYLD_FALLBACK_LIBRARY_PATH".to_string(), format!("{}:/usr/lib", fw.display())),
+        ("DYLD_FALLBACK_LIBRARY_PATH".to_string(), lib_path),
         ("WINEDEBUG".to_string(), std::env::var("WINEDEBUG").unwrap_or_else(|_| "-all".into())),
     ];
     // MoltenVK prints its whole feature list on every start unless told not to.
@@ -137,10 +147,14 @@ fn wine_env(prefix: &Path, conf: &BTreeMap<String, String>, contents: &Path) -> 
     // Sikarugir's Wine loads a renderer when its own variable points at the
     // renderer's `wine` folder. Plain WINEDLLPATH + WINEDLLOVERRIDES does not
     // work with this build: it keeps loading Wine's built-in d3d11.
-    let renderer = get("renderer", "wined3d");
     if RENDERERS.iter().any(|(n, _)| *n == renderer) {
-        let wine_dir = contents.join("SharedSupport/renderer").join(&renderer).join("wine");
+        let wine_dir = renderer_dir.join("wine");
         env.push((format!("WINEDLLPATH_{}", renderer.to_uppercase()), wine_dir.display().to_string()));
+    }
+    if renderer == "d3dmetal" {
+        let ext = renderer_dir.join("external");
+        env.push(("CX_APPLEGPTK_LIBD3DSHARED_PATH".to_string(), ext.join("libd3dshared.dylib").display().to_string()));
+        env.push(("DYLD_FALLBACK_FRAMEWORK_PATH".to_string(), ext.display().to_string()));
     }
     for (k, v) in conf {
         if let Some(name) = k.strip_prefix("env.") {
@@ -274,7 +288,7 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
         "renderer" => {
             let known = value == "wined3d" || RENDERERS.iter().any(|(n, _)| *n == value);
             if !known {
-                return Err("renderer must be wined3d, dxmt or dxvk".into());
+                return Err("renderer must be wined3d, dxmt, dxvk or d3dmetal".into());
             }
             apply_renderer(&b, value)?;
         }
@@ -451,7 +465,7 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew games NAME                  list the Steam games installed in a bottle
   corkscrew launch NAME APPID           start one game (starts Steam if needed)
   corkscrew shortcut NAME APPID         make ~/Applications/<Game>.app for one game
-  corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk), msync (on|off),
+  corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME
   corkscrew kill NAME                   stop everything running in a bottle";
 
@@ -534,6 +548,11 @@ mod tests {
         assert!(!env.contains_key("WINEDLLOVERRIDES"));
         assert_eq!(env["DXMT_LOG_LEVEL"], "none");
         assert!(!env.contains_key("WINEMSYNC"));
+        let conf = parse_conf("renderer=d3dmetal\n");
+        let env: BTreeMap<_, _> = wine_env(Path::new("/b"), &conf, Path::new("/t")).into_iter().collect();
+        assert_eq!(env["WINEDLLPATH_D3DMETAL"], "/t/SharedSupport/renderer/d3dmetal/wine");
+        assert_eq!(env["CX_APPLEGPTK_LIBD3DSHARED_PATH"], "/t/SharedSupport/renderer/d3dmetal/external/libd3dshared.dylib");
+        assert!(env["DYLD_FALLBACK_LIBRARY_PATH"].starts_with("/t/SharedSupport/renderer/d3dmetal/external:/t/Frameworks"));
         let plain: BTreeMap<_, _> = wine_env(Path::new("/b"), &BTreeMap::new(), Path::new("/t")).into_iter().collect();
         assert_eq!(plain["WINEMSYNC"], "1");
         assert!(!plain.keys().any(|k| k.starts_with("WINEDLLPATH")));

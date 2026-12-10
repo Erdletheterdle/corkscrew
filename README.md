@@ -12,7 +12,7 @@ It drives Sikarugir's free Wine build and helper libraries; it does not bundle t
     corkscrew games NAME                list the Steam games installed in a bottle
     corkscrew launch NAME APPID         start one game (starts Steam if needed)
     corkscrew shortcut NAME APPID       make ~/Applications/<Game>.app for one game
-    corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk), msync (on|off),
+    corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME
     corkscrew kill NAME
 
@@ -22,12 +22,13 @@ Everything lives under `~/Library/Application Support/Corkscrew`:
   github.com/Sikarugir-App/Engines. Wine 11.0_1 starts no Windows process on macOS 27
   (Sikarugir issue #295).
 - `template-1.0.30/`: Template-1.0.30.tar.xz from github.com/Sikarugir-App/Template
-  (helper libraries, MoltenVK, DXMT, DXVK). It also contains Apple's D3DMetal, which
-  corkscrew does not use.
+  (helper libraries, MoltenVK, DXMT, DXVK). It also contains Apple's D3DMetal 4.0b3
+  (DirectX 11/12), used only when a bottle's renderer is set to d3dmetal. Apple's
+  licence: Apple hardware only, non-commercial distribution only.
 - `bottles/NAME`: one Wine prefix per bottle, with `corkscrew.conf` (key=value).
 - `cache/SteamSetup.exe`: Valve's installer.
 
 Needs Rosetta 2. Build: `cargo build --release`; tests: `cargo test`.
 
-Not done yet: DirectX 12 (needs D3DMetal), a window, downloading
+Not done yet: a window, downloading
 the pieces itself.
