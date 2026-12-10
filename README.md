@@ -9,6 +9,9 @@ It drives Sikarugir's free Wine build and helper libraries; it does not bundle t
     corkscrew run NAME PROGRAM [ARGS]   run a Windows program in a bottle
     corkscrew steam NAME --install      install Windows Steam into a bottle
     corkscrew steam NAME                start Steam in a bottle
+    corkscrew games NAME                list the Steam games installed in a bottle
+    corkscrew launch NAME APPID         start one game (starts Steam if needed)
+    corkscrew shortcut NAME APPID       make ~/Applications/<Game>.app for one game
     corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk), msync (on|off),
                                         engine, steam_args, env.NAME
     corkscrew kill NAME
@@ -26,5 +29,5 @@ Everything lives under `~/Library/Application Support/Corkscrew`:
 
 Needs Rosetta 2. Build: `cargo build --release`; tests: `cargo test`.
 
-Not done yet: DirectX 12 (needs D3DMetal), a window, per-game shortcuts, downloading
+Not done yet: DirectX 12 (needs D3DMetal), a window, downloading
 the pieces itself.

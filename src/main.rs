@@ -235,7 +235,11 @@ fn cmd_create(name: &str) -> Res<i32> {
     if code != 0 || !dir.join("system.reg").is_file() {
         return Err(format!("Wine didn't finish setting up '{name}' (exit {code})"));
     }
-    let b = Bottle { name: name.to_string(), dir, conf: BTreeMap::from([("engine".into(), DEFAULT_ENGINE.into())]) };
+    let b = Bottle { name: name.to_string(), dir, conf: BTreeMap::from([
+        ("engine".to_string(), DEFAULT_ENGINE.to_string()),
+        // Wine's built-in d3d11 can't start most games here; DXMT can.
+        ("renderer".to_string(), "dxmt".to_string()),
+    ]) };
     b.save()?;
     println!("created {}", b.dir.display());
     Ok(0)
@@ -319,12 +323,111 @@ fn cmd_steam(name: &str, install: bool) -> Res<i32> {
     if !steam.is_file() {
         return Err(format!("Steam isn't in '{name}' (try: corkscrew steam {name} --install)"));
     }
-    let log = fs::File::create(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
+    start_steam(&b, &[])?;
+    println!("Steam is starting in '{name}' (log: {})", b.dir.join("corkscrew.log").display());
+    Ok(0)
+}
+
+/// Start steam.exe in the bottle with extra arguments. If Steam is already
+/// running there, it hands the arguments to the running copy.
+fn start_steam(b: &Bottle, extra: &[String]) -> Res<()> {
+    let steam = b.dir.join(STEAM_EXE);
+    if !steam.is_file() {
+        return Err(format!("Steam isn't in '{}' (try: corkscrew steam {} --install)", b.name, b.name));
+    }
+    let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
     let mut c = wine_cmd(&b.engine(), &b.dir, &b.conf, "wine")?;
-    c.arg(&steam).args(b.get("steam_args", "").split_whitespace());
+    c.arg(&steam).args(b.get("steam_args", "").split_whitespace()).args(extra);
     c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     c.spawn().map_err(|e| format!("couldn't start Steam: {e}"))?;
-    println!("Steam is starting in '{name}' (log: {})", b.dir.join("corkscrew.log").display());
+    Ok(())
+}
+
+/// The value of `"key"  "value"` in a Steam .acf file.
+fn acf_value(text: &str, key: &str) -> Option<String> {
+    text.lines().find_map(|l| {
+        let mut parts = l.trim().split('"');
+        (parts.nth(1)? == key).then(|| parts.nth(1).map(str::to_string))?
+    })
+}
+
+/// Installed games in a bottle as (app id, name), sorted by name.
+fn installed_games(b: &Bottle) -> Vec<(String, String)> {
+    let dir = b.dir.join(STEAM_EXE).with_file_name("steamapps");
+    let mut games: Vec<(String, String)> = read_dir(&dir)
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| file_name(p).starts_with("appmanifest_") && file_name(p).ends_with(".acf"))
+        .filter_map(|p| {
+            let text = fs::read_to_string(p).ok()?;
+            Some((acf_value(&text, "appid")?, acf_value(&text, "name")?))
+        })
+        .filter(|(_, name)| name != "Steamworks Common Redistributables")
+        .collect();
+    games.sort_by(|a, b| a.1.cmp(&b.1));
+    games
+}
+
+fn valid_appid(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 10 && id.chars().all(|c| c.is_ascii_digit())
+}
+
+fn cmd_games(name: &str) -> Res<i32> {
+    let b = Bottle::open(name)?;
+    for (id, game) in installed_games(&b) {
+        println!("{id:<10} {game}");
+    }
+    Ok(0)
+}
+
+fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
+    if !valid_appid(appid) {
+        return Err(format!("'{appid}' isn't a Steam app id (see: corkscrew games {name})"));
+    }
+    let b = Bottle::open(name)?;
+    start_steam(&b, &["-applaunch".to_string(), appid.to_string()])?;
+    println!("launching app {appid} in '{name}'");
+    Ok(0)
+}
+
+/// A file-name-safe version of a game's name.
+fn app_file_name(game: &str) -> String {
+    let clean: String = game.chars().map(|c| if c.is_alphanumeric() || " -_.'&!".contains(c) { c } else { ' ' }).collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean.trim_matches(|c| c == '.' || c == ' ').to_string();
+    if clean.is_empty() { "Game".to_string() } else { clean }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Make `~/Applications/<Game>.app`, a double-clickable launcher for one game.
+fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
+    let b = Bottle::open(name)?;
+    let games = installed_games(&b);
+    let Some((_, game)) = games.iter().find(|(id, _)| id == appid) else {
+        return Err(format!("no installed game with app id '{appid}' in '{name}' (see: corkscrew games {name})"));
+    };
+    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let app = Path::new(&home).join("Applications").join(format!("{}.app", app_file_name(game)));
+    let macos = app.join("Contents/MacOS");
+    fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{bottle}.{appid}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n</dict></plist>\n",
+        n = xml_escape(game),
+        bottle = name,
+    );
+    fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
+    // The bottle name and app id are checked to be shell-safe; the tool's own
+    // path goes in single quotes.
+    let script = format!("#!/bin/sh\nexec '{}' launch {name} {appid}\n", me.display().to_string().replace('\'', "'\\''"));
+    let launcher = macos.join("launch");
+    fs::write(&launcher, script).map_err(|e| e.to_string())?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    println!("made {}", app.display());
     Ok(0)
 }
 
@@ -345,6 +448,9 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew run NAME PROGRAM [ARGS]     run a Windows program in a bottle
   corkscrew steam NAME --install        install Windows Steam into a bottle
   corkscrew steam NAME                  start Steam in a bottle
+  corkscrew games NAME                  list the Steam games installed in a bottle
+  corkscrew launch NAME APPID           start one game (starts Steam if needed)
+  corkscrew shortcut NAME APPID         make ~/Applications/<Game>.app for one game
   corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk), msync (on|off),
                                         engine, steam_args, env.NAME
   corkscrew kill NAME                   stop everything running in a bottle";
@@ -360,6 +466,9 @@ fn main() {
         ["set", name, key, value] => cmd_set(name, key, value),
         ["steam", name, "--install"] => cmd_steam(name, true),
         ["steam", name] => cmd_steam(name, false),
+        ["games", name] => cmd_games(name),
+        ["launch", name, appid] => cmd_launch(name, appid),
+        ["shortcut", name, appid] => cmd_shortcut(name, appid),
         ["kill", name] => cmd_kill(name),
         _ => {
             eprintln!("{USAGE}");
@@ -386,6 +495,26 @@ mod tests {
         for bad in ["", "..", ".hidden", "a/b", "a b", "../x"] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn steam_manifest() {
+        let acf = "\"AppState\"\n{\n\t\"appid\"\t\t\"3167020\"\n\t\"name\"\t\t\"Warhammer Survivors\"\n\t\"installdir\"\t\t\"x\"\n}\n";
+        assert_eq!(acf_value(acf, "appid").as_deref(), Some("3167020"));
+        assert_eq!(acf_value(acf, "name").as_deref(), Some("Warhammer Survivors"));
+        assert_eq!(acf_value(acf, "missing"), None);
+        assert!(valid_appid("3167020"));
+        for bad in ["", "12a", "1; rm -rf ~", "12345678901"] {
+            assert!(!valid_appid(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn shortcut_names() {
+        assert_eq!(app_file_name("Warhammer 40,000: Boltgun 2"), "Warhammer 40 000 Boltgun 2");
+        assert_eq!(app_file_name("a/b\\c"), "a b c");
+        assert_eq!(app_file_name("../.."), "Game");
+        assert_eq!(xml_escape("Tom & <Jerry>"), "Tom &amp; &lt;Jerry&gt;");
     }
 
     #[test]
