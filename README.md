@@ -45,3 +45,5 @@ its real program and `launch` and shortcuts use that, with Steam started first:
 
 Unreal games need their project name as the first argument, as their launcher
 would pass it.
+
+Licence: MIT (see LICENSE). That covers corkscrew only, not the Wine, Steam or Apple pieces it drives.

@@ -3,5 +3,6 @@ name = "corkscrew"
 version = "0.1.0"
 edition = "2021"
 description = "Small Wine bottle manager for Apple Silicon Macs"
+license = "MIT"
 
 [dependencies]
