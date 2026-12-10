@@ -308,7 +308,8 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
                 return Err(format!("no such program in '{name}': {value}"));
             }
         }
-        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME, exe.APPID".into()),
+        k if k.strip_prefix("args.").is_some_and(valid_appid) => {}
+        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME, exe.APPID, args.APPID".into()),
     }
     b.conf.insert(key.to_string(), value.to_string());
     b.save()?;
@@ -436,12 +437,17 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
     let mut c = wine_cmd(&b.engine(), &b.dir, &b.conf, "wine")?;
-    c.arg(&exe).env("SteamAppId", appid).env("SteamGameId", appid);
+    // The Windows path, not the Mac one: given the Mac path Wine runs the game
+    // from its Z: drive, and Unreal games then exit at once.
+    c.arg(win_exe).args(b.get(&format!("args.{appid}"), "").split_whitespace());
+    c.env("SteamAppId", appid).env("SteamGameId", appid);
     if let Some(dir) = exe.parent() {
         c.current_dir(dir);
     }
     c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    c.spawn().map_err(|e| format!("couldn't start {win_exe}: {e}"))?;
+    // Wait for the game: macOS ends everything a shortcut started as soon as
+    // the shortcut's own process exits.
+    c.status().map_err(|e| format!("couldn't start {win_exe}: {e}"))?;
     Ok(())
 }
 
@@ -451,8 +457,8 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
     }
     let b = Bottle::open(name)?;
     if let Some(exe) = b.conf.get(&format!("exe.{appid}")) {
+        println!("launching app {appid} in '{name}' from {exe} (this waits until the game closes)");
         launch_direct(&b, appid, exe)?;
-        println!("launching app {appid} in '{name}' from {exe}");
         return Ok(0);
     }
     start_steam(&b, &["-applaunch".to_string(), appid.to_string()])?;
@@ -523,7 +529,8 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew shortcut NAME APPID         make ~/Applications/<Game>.app for one game
   corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME,
-                                        exe.APPID (start that game from this program)
+                                        exe.APPID (start that game from this program),
+                                        args.APPID (what to pass it)
   corkscrew kill NAME                   stop everything running in a bottle";
 
 fn main() {

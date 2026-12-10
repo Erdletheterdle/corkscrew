@@ -40,3 +40,7 @@ Some games start through a small launcher program that fails under Wine
 its real program and `launch` and shortcuts use that, with Steam started first:
 
     corkscrew set games exe.3115160 'C:\Program Files (x86)\Steam\steamapps\common\Boltgun2\Boltgun2\Binaries\Win64\Boltgun2-Win64-Shipping.exe'
+    corkscrew set games args.3115160 Boltgun2
+
+Unreal games need their project name as the first argument, as their launcher
+would pass it.
