@@ -412,7 +412,8 @@ fn win_to_unix(bottle: &Path, win: &str) -> Option<PathBuf> {
 
 fn steam_running(b: &Bottle) -> bool {
     let steam = b.dir.join(STEAM_EXE).display().to_string();
-    Command::new("pgrep").arg("-f").arg(&steam).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+    // Not pgrep: the path has "(x86)" in it, which pgrep reads as a pattern.
+    Command::new("ps").args(["ax", "-o", "command="]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&steam))
 }
 
 /// Start a game's own program instead of asking Steam to start it. Some games'
