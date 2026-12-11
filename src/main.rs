@@ -459,7 +459,9 @@ fn host_app(b: &Bottle) -> Option<PathBuf> {
     let places = host_places();
     let look = |app: &PathBuf| (app.exists(), fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)).unwrap_or_default(), app.join("Contents/MacOS/wine").is_file());
     match pick_host(&places.iter().map(look).collect::<Vec<_>>(), &b.name) {
-        Ok(i) => Some(places[i].clone()),
+        Ok(i) if launcher_current(&places[i]) => Some(places[i].clone()),
+        // Its launcher is from an older corkscrew: remake it in place.
+        Ok(_) => make_app(b).inspect_err(|e| note(&format!("couldn't update Corkscrew.app, so no Game Mode: {e}"))).ok(),
         Err(true) => {
             note(&format!("Corkscrew.app starts Steam in another bottle, so Steam in '{0}' runs outside it and its games get no Game Mode (to use it for this bottle: corkscrew app {0})", b.name));
             None
@@ -693,6 +695,7 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
     // treats the game as the shortcut's app (Game Mode needs that) when the
     // game is that very process.
     use std::os::unix::process::CommandExt;
+    report(&Ok(0));
     let e = c.exec();
     Err(format!("couldn't start {win_exe}: {e}"))
 }
@@ -716,11 +719,14 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
                 let status = b.dir.join(format!("launch-status-{}", std::process::id()));
                 let _ = fs::remove_file(&status);
                 let opened = Command::new(opener().ok_or("no way to open apps")?).arg("-W").arg(&app).arg("--args").arg("--status").arg(&status).status();
+                // Once the game has started, how it ends isn't known here: the
+                // shortcut's process becomes Wine, and `open` hides its exit code.
                 let failed = fs::read_to_string(&status);
                 let _ = fs::remove_file(&status);
-                return match (opened, failed) {
-                    (_, Ok(why)) => Err(why),
-                    (Ok(st), _) if st.success() => Ok(0),
+                return match (opened, failed.as_deref()) {
+                    (Ok(st), Ok("ok")) if st.success() => Ok(0),
+                    (Ok(st), Err(_)) if st.success() => Err(format!("{} didn't say whether the game started (if the game was already open, close it first)", app.display())),
+                    (_, Ok(why)) if why != "ok" => Err(why.to_string()),
                     _ => Err(format!("couldn't open {}", app.display())),
                 };
             }
@@ -736,16 +742,20 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
     // that Steam.
     let login = b.dir.join(STEAM_EXE).with_file_name("logs/steamui_login.txt");
     let previous = fs::metadata(&login).ok();
+    let was_running = steam_running(&b);
     let hosted = start_steam_hosted(&b, false);
     if hosted {
         let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
         login::wait(&b, &login, previous.as_ref(), &log)?;
     }
     let mut ask = start_steam_from(&b, &["-applaunch".to_string(), appid.to_string()], b.engine().join("bin/wine"))?;
-    if hosted {
-        // It only hands the request to the Steam in Corkscrew.app. Let it
-        // finish: macOS ends what a shortcut started once the shortcut exits.
-        let _ = ask.wait();
+    if hosted || was_running {
+        // This steam.exe only hands the request to the Steam that's running.
+        // Let it finish: macOS ends what a shortcut started once the
+        // shortcut's own process exits.
+        if !ask.wait().is_ok_and(|s| s.success()) {
+            return Err(format!("Steam in '{name}' didn't take the request to start app {appid}"));
+        }
     }
     println!("launching app {appid} in '{name}'");
     Ok(0)
@@ -758,15 +768,16 @@ fn game_app(b: &Bottle, appid: &str) -> Option<PathBuf> {
     let (_, game) = installed_games(b).into_iter().find(|(id, _)| id == appid)?;
     let app = Path::new(&std::env::var("HOME").ok()?).join("Applications").join(format!("{}.app", app_file_name(&game)));
     let ours = || launches(&fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)).unwrap_or_default(), &["launch", &b.name, appid]) && app.join("Contents/MacOS/wine").is_file();
-    if ours() {
+    if ours() && launcher_current(&app) {
         return Some(app);
     }
-    if app.exists() {
+    // Ours with an older launcher is remade below.
+    if app.exists() && !ours() {
         note(&format!("{} isn't this game's corkscrew shortcut, so the game runs without Game Mode (remake it: corkscrew shortcut {} {appid})", app.display(), b.name));
         return None;
     }
     cmd_shortcut(&b.name, appid).inspect_err(|e| note(&format!("couldn't make the game's shortcut, so no Game Mode: {e}"))).ok()?;
-    ours().then_some(app)
+    (ours() && launcher_current(&app)).then_some(app)
 }
 
 /// A file-name-safe version of a game's name.
@@ -811,6 +822,29 @@ const SHORTCUT_ENV: &str = "CORKSCREW_SHORTCUT";
 /// In a shortcut's `Contents/Resources`: this program's path, then the
 /// arguments to run it with, one per line.
 const SHORTCUT_FILE: &str = "corkscrew-launch";
+
+/// In a shortcut's `Contents/Resources`: which launcher it has. A launcher
+/// from before 2 drops what the app is opened with (`--status FILE`,
+/// `-silent`), so such an app is remade before corkscrew opens it.
+const LAUNCHER_FILE: &str = "corkscrew-launcher";
+const LAUNCHER: &str = "2";
+
+fn launcher_current(app: &Path) -> bool {
+    fs::read_to_string(app.join("Contents/Resources").join(LAUNCHER_FILE)).is_ok_and(|v| v.trim() == LAUNCHER)
+}
+
+/// Where a `launch NAME APPID --status FILE` reports: `ok` once the game is
+/// about to start or Steam has been asked for it, else what went wrong.
+static STATUS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn report(result: &Res<i32>) {
+    if let Some(file) = STATUS.get() {
+        let _ = fs::write(file, match result {
+            Ok(_) => "ok",
+            Err(e) => e,
+        });
+    }
+}
 
 /// In a bottle while Corkscrew.app has Steam running there: the app's path,
 /// then the process id of its `steam NAME --wait`.
@@ -861,6 +895,7 @@ fn shortcut_programs(b: &Bottle, app: &Path, args: &[&str]) -> Res<()> {
     let err = |what: &str, e: std::io::Error| format!("couldn't set up {what} in the shortcut: {e}");
     fs::create_dir_all(contents.join("Resources")).map_err(|e| err("Resources", e))?;
     fs::write(contents.join("Resources").join(SHORTCUT_FILE), format!("{}\n{}\n", me.display(), args.join("\n"))).map_err(|e| err("the launch file", e))?;
+    fs::write(contents.join("Resources").join(LAUNCHER_FILE), LAUNCHER).map_err(|e| err("the launcher version", e))?;
     let engine = b.engine();
     let stamp = engine_stamp::snapshot(&engine)?;
     use std::os::unix::fs::symlink;
@@ -1059,7 +1094,12 @@ fn main() {
         ["launch", name, appid] => cmd_launch(name, appid),
         // From a terminal's `launch`, through the game's shortcut: the
         // terminal reads why it failed from this file.
-        ["launch", name, appid, "--status", file] => cmd_launch(name, appid).inspect_err(|e| drop(fs::write(file, e))),
+        ["launch", name, appid, "--status", file] => {
+            let _ = STATUS.set(PathBuf::from(file));
+            let result = cmd_launch(name, appid);
+            report(&result);
+            result
+        }
         ["shortcut", name, appid] => cmd_shortcut(name, appid),
         ["app", name] => cmd_app(name),
         ["kill", name] => cmd_kill(name),

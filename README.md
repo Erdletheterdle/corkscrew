@@ -59,6 +59,10 @@ game with `exe.APPID`) or Corkscrew.app first (for a game Steam starts). An
 app that isn't there yet is made. A game run as the terminal's own process
 would get no Game Mode.
 
+`launch` for a game with `exe.APPID` waits until the game closes and fails if
+the game couldn't be started. How the game itself ended is not reported: its
+exit code doesn't come back through the app.
+
 Boltgun 2 also activated Game Mode through Steam's Play button and through
 its direct-launch icon with Steam already open. In lock-screen tests, Game
 Mode resumed automatically after unlock for Boltgun 2 with D3DMetal and

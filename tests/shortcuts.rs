@@ -289,7 +289,10 @@ impl Fixture {
         let wine = r#"#!/bin/sh
 case "$1" in
   *steam.exe)
-    case " $* " in *" -applaunch "*) printf '%s\n' "$*" > "$CORKSCREW_ROOT/asked"; exit 0 ;; esac
+    case " $* " in *" -applaunch "*)
+      test -f "$CORKSCREW_ROOT/refuse" && exit 3
+      sleep 2; printf '%s\n' "$*" > "$CORKSCREW_ROOT/asked"; exit 0 ;;
+    esac
     printf '%s\n%s\n' "$0" "$*" > "$CORKSCREW_ROOT/steam-loader"
     printf 'Client version: 2\nSetLoginState: Success\n' >> "$(dirname "$1")/logs/steamui_login.txt"
     touch "$CORKSCREW_ROOT/running"
@@ -396,5 +399,62 @@ fn host_app_of_another_bottle_is_reported() {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     assert!(f.read("steam-loader").starts_with(&f.engine().join("bin/wine").display().to_string()));
+    f.quit_steam();
+}
+
+// An icon made before the launcher passed on `--status` (only the installed
+// corkscrew was updated since): `launch` remakes it first, so a failure
+// inside it still fails the command.
+#[test]
+fn cli_launch_updates_an_older_launcher_before_trusting_it() {
+    let f = Fixture::with_apps("legacy");
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Missing.exe\n");
+    success(f.cli(&["shortcut", "test", "42"]));
+    let resources = f.app().join("Contents/Resources");
+    fs::remove_file(resources.join("corkscrew-launcher")).unwrap();
+    let old = format!(
+        "#!/bin/sh\nCORKSCREW_SHORTCUT=\"$(cd \"$(dirname \"$0\")/../..\" && pwd)\" exec '{}' launch test 42\n",
+        env!("CARGO_BIN_EXE_corkscrew")
+    );
+    let launch = f.app().join("Contents/MacOS/launch");
+    fs::remove_file(&launch).unwrap();
+    fs::write(&launch, old).unwrap();
+    fs::set_permissions(&launch, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = f.cli(&["launch", "test", "42"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exe.42 isn't a program"));
+    assert_eq!(fs::read_to_string(resources.join("corkscrew-launcher")).unwrap(), "2");
+    f.quit_steam();
+}
+
+// A shortcut that never says how the launch went is a failure, not a success.
+#[test]
+fn cli_launch_needs_the_shortcut_to_answer() {
+    let f = Fixture::with_apps("noanswer");
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Game.exe\n");
+    success(f.cli(&["shortcut", "test", "42"]));
+    let out = f
+        .command(Path::new(env!("CARGO_BIN_EXE_corkscrew")))
+        .env("CORKSCREW_OPEN", "/usr/bin/true")
+        .args(["launch", "test", "42"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("didn't say whether the game started"));
+}
+
+// A Steam-started icon with Steam already up waits until Steam has the
+// request, and fails when Steam doesn't take it.
+#[test]
+fn warm_icon_waits_for_steam_to_take_the_request() {
+    let f = Fixture::with_apps("warm");
+    success(f.cli(&["shortcut", "test", "42"]));
+    f.write("running", "");
+    success(f.apps(&f.app().join("Contents/MacOS/launch")).output().unwrap());
+    assert!(f.read("asked").contains("-applaunch 42"), "{}", f.read("asked"));
+    f.write("refuse", "");
+    let out = f.apps(&f.app().join("Contents/MacOS/launch")).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("didn't take the request"));
     f.quit_steam();
 }
