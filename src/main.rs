@@ -424,6 +424,10 @@ fn pick_host(places: &[(bool, String, bool)], bottle: &str) -> Result<usize, boo
 /// neither looked for nor made: an app opened by macOS wouldn't know about
 /// that root. A test names a stand-in with `CORKSCREW_OPEN`.
 fn opener() -> Option<PathBuf> {
+    // Run by a shell-script app (see `write_app`): start things directly.
+    if std::env::var_os("CORKSCREW_PLAIN").is_some() {
+        return None;
+    }
     match std::env::var_os("CORKSCREW_OPEN") {
         Some(p) => Some(p.into()),
         None if std::env::var_os("CORKSCREW_ROOT").is_some() => None,
@@ -435,7 +439,10 @@ fn opener() -> Option<PathBuf> {
 /// keeps to its own `HOME`), then `~/Applications`.
 fn host_places() -> Vec<PathBuf> {
     let mut places = Vec::new();
-    if std::env::var_os("CORKSCREW_ROOT").is_none() {
+    // A test names a stand-in for /Applications.
+    if let Some(system) = std::env::var_os("CORKSCREW_SYSTEM_APPS") {
+        places.push(Path::new(&system).join("Corkscrew.app"));
+    } else if std::env::var_os("CORKSCREW_ROOT").is_none() {
         places.push(PathBuf::from("/Applications/Corkscrew.app"));
     }
     places.extend(std::env::var("HOME").ok().map(|home| Path::new(&home).join("Applications/Corkscrew.app")));
@@ -461,12 +468,12 @@ fn host_app(b: &Bottle) -> Option<PathBuf> {
     match pick_host(&places.iter().map(look).collect::<Vec<_>>(), &b.name) {
         Ok(i) if launcher_current(&places[i]) => Some(places[i].clone()),
         // Its launcher is from an older corkscrew: remake it in place.
-        Ok(_) => make_app(b).inspect_err(|e| note(&format!("couldn't update Corkscrew.app, so no Game Mode: {e}"))).ok(),
+        Ok(i) => make_app_at(b, &places[i]).inspect_err(|e| note(&format!("couldn't update {}, so no Game Mode: {e}", places[i].display()))).ok().filter(|_| look(&places[i]).2 && launcher_current(&places[i])).map(|_| places[i].clone()),
         Err(true) => {
             note(&format!("Corkscrew.app starts Steam in another bottle, so Steam in '{0}' runs outside it and its games get no Game Mode (to use it for this bottle: corkscrew app {0})", b.name));
             None
         }
-        Err(false) => make_app(b).inspect_err(|e| note(&format!("couldn't make Corkscrew.app, so no Game Mode: {e}"))).ok().filter(|app| look(app).2),
+        Err(false) => make_app(b).inspect_err(|e| note(&format!("couldn't make Corkscrew.app, so no Game Mode: {e}"))).ok().filter(|app| look(app).2 && launcher_current(app)),
     }
 }
 
@@ -890,12 +897,27 @@ fn refresh_own_shortcut(b: &Bottle, args: &[&str]) -> Res<()> {
 /// gets its own copy of the Wine loader, with links to the engine's folders
 /// that the loader looks for beside itself.
 fn shortcut_programs(b: &Bottle, app: &Path, args: &[&str]) -> Res<()> {
+    native_programs(b, app, args).inspect_err(|_| {
+        // Back to a plain shell-script app: nothing may be left that makes
+        // it look like one with its own Wine.
+        let contents = app.join("Contents");
+        for file in ["MacOS/wine", "MacOS/wineserver", "MacOS/launch.tmp", "bin", "share"] {
+            let _ = fs::remove_file(contents.join(file));
+        }
+        for file in [SHORTCUT_FILE, LAUNCHER_FILE] {
+            let _ = fs::remove_file(contents.join("Resources").join(file));
+        }
+        let _ = fs::remove_file(app.join(STAMP));
+        let _ = fs::remove_dir_all(contents.join("lib"));
+    })
+}
+
+fn native_programs(b: &Bottle, app: &Path, args: &[&str]) -> Res<()> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let contents = app.join("Contents");
     let err = |what: &str, e: std::io::Error| format!("couldn't set up {what} in the shortcut: {e}");
     fs::create_dir_all(contents.join("Resources")).map_err(|e| err("Resources", e))?;
     fs::write(contents.join("Resources").join(SHORTCUT_FILE), format!("{}\n{}\n", me.display(), args.join("\n"))).map_err(|e| err("the launch file", e))?;
-    fs::write(contents.join("Resources").join(LAUNCHER_FILE), LAUNCHER).map_err(|e| err("the launcher version", e))?;
     let engine = b.engine();
     let stamp = engine_stamp::snapshot(&engine)?;
     use std::os::unix::fs::symlink;
@@ -930,6 +952,8 @@ fn shortcut_programs(b: &Bottle, app: &Path, args: &[&str]) -> Res<()> {
     let launcher = contents.join("MacOS/launch");
     let pending = launcher.with_file_name("launch.tmp");
     fs::copy(&me, &pending).map_err(|e| err("the launcher", e))?;
+    fs::write(contents.join("Resources").join(LAUNCHER_FILE), LAUNCHER).map_err(|e| err("the launcher version", e))?;
+    // Last and in one step: until here `launch` is the shell script.
     fs::rename(&pending, &launcher).map_err(|e| err("the launcher", e))?;
     Ok(())
 }
@@ -971,7 +995,9 @@ fn write_app(app: &Path, title: &str, id: &str, has_icon: bool, is_game: bool, s
     );
     fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
     let launcher = macos.join("launch");
-    fs::write(&launcher, format!("#!/bin/sh\n{script}")).map_err(|e| e.to_string())?;
+    // CORKSCREW_PLAIN: this script is the whole app, so the corkscrew it runs
+    // must not open apps (itself) in turn.
+    fs::write(&launcher, format!("#!/bin/sh\nexport CORKSCREW_PLAIN=1\n{script}")).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     Ok(())
@@ -986,7 +1012,6 @@ fn cmd_app(name: &str) -> Res<i32> {
 }
 
 fn make_app(b: &Bottle) -> Res<PathBuf> {
-    let name = b.name.as_str();
     // The first place that can be written: a file can be made beside it.
     let places = host_places();
     let writable = |app: &&PathBuf| {
@@ -994,6 +1019,13 @@ fn make_app(b: &Bottle) -> Res<PathBuf> {
         fs::File::create_new(&probe).is_ok() && fs::remove_file(&probe).is_ok()
     };
     let app = places.iter().find(writable).or(places.last()).ok_or("HOME is not set")?.clone();
+    make_app_at(b, &app)?;
+    Ok(app)
+}
+
+/// Make this bottle's Corkscrew.app at exactly `app`.
+fn make_app_at(b: &Bottle, app: &Path) -> Res<()> {
+    let name = b.name.as_str();
     // macOS stops everything an app started as soon as its script ends, so
     // the script waits for Steam to come up and then for it to quit.
     let script = format!(
@@ -1001,7 +1033,7 @@ fn make_app(b: &Bottle) -> Res<PathBuf> {
         me = me_quoted()?,
     );
     // Marked as a game so Game Mode can come on for games started from Steam.
-    build_app(&app, |new| {
+    build_app(app, |new| {
         fs::create_dir_all(new.join("Contents/Resources")).map_err(|e| e.to_string())?;
         fs::write(new.join("Contents/Resources/AppIcon.icns"), include_bytes!("../assets/corkscrew.icns")).map_err(|e| e.to_string())?;
         write_app(new, "Corkscrew", "app", true, true, &script)?;
@@ -1010,8 +1042,7 @@ fn make_app(b: &Bottle) -> Res<PathBuf> {
             eprintln!("note: {e}; the app works, but macOS won't see its games as games");
         }
         Ok(())
-    })?;
-    Ok(app)
+    })
 }
 
 /// Steam's own icon for a game: `steam/games/<hash>.ico`, where `<hash>` is

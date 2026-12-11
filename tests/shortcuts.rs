@@ -305,7 +305,7 @@ esac
 test -f "$CORKSCREW_ROOT/running" || exit 0
 case "$*" in
   *-p*) echo 'corkscrew steam test --wait' ;;
-  *) echo "00:01 $CORKSCREW_ROOT/bottles/test/drive_c/Program Files (x86)/Steam/steam.exe" ;;
+  *) echo "59:00 $CORKSCREW_ROOT/bottles/test/drive_c/Program Files (x86)/Steam/steam.exe" ;;
 esac
 "#;
         for (tool, text) in [("ps", ps), ("open", OPEN)] {
@@ -456,5 +456,74 @@ fn warm_icon_waits_for_steam_to_take_the_request() {
     let out = f.apps(&f.app().join("Contents/MacOS/launch")).output().unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("didn't take the request"));
+    f.quit_steam();
+}
+
+fn other_bottles_host(dir: &Path) {
+    let contents = dir.join("Corkscrew.app/Contents");
+    for (file, text) in [
+        ("Info.plist", "<string>local.corkscrew.app</string>"),
+        ("Resources/corkscrew-launch", "/nowhere/corkscrew\nsteam\nother\n--wait\n"),
+        ("Resources/corkscrew-launcher", "2"),
+        ("MacOS/wine", ""),
+    ] {
+        fs::create_dir_all(contents.join(file).parent().unwrap()).unwrap();
+        fs::write(contents.join(file), text).unwrap();
+    }
+}
+
+// An outdated Corkscrew.app is updated where it is, whichever place that is,
+// and another bottle's app in the other place is left alone.
+#[test]
+fn outdated_host_is_updated_in_its_own_place() {
+    for system_is_ours in [false, true] {
+        let f = Fixture::with_apps(if system_is_ours { "hostsys" } else { "hostuser" });
+        let (system, user) = (f.0.join("SystemApps"), f.0.join("Applications"));
+        fs::create_dir_all(&system).unwrap();
+        let (ours, theirs) = if system_is_ours { (&system, &user) } else { (&user, &system) };
+        let mut make = f.apps(Path::new(env!("CARGO_BIN_EXE_corkscrew")));
+        if system_is_ours {
+            make.env("CORKSCREW_SYSTEM_APPS", &system);
+        }
+        success(make.args(["app", "test"]).output().unwrap());
+        let version = ours.join("Corkscrew.app/Contents/Resources/corkscrew-launcher");
+        fs::remove_file(&version).unwrap();
+        other_bottles_host(theirs);
+        let out = f
+            .apps(Path::new(env!("CARGO_BIN_EXE_corkscrew")))
+            .env("CORKSCREW_SYSTEM_APPS", &system)
+            .args(["steam", "test"])
+            .output()
+            .unwrap();
+        success(out);
+        assert_eq!(fs::read_to_string(&version).unwrap(), "2");
+        let launch = fs::read_to_string(theirs.join("Corkscrew.app/Contents/Resources/corkscrew-launch")).unwrap();
+        assert!(launch.contains("\nother\n"), "{launch}");
+        let steam = f.read("steam-loader");
+        assert!(steam.starts_with(&ours.join("Corkscrew.app/Contents/MacOS/wine").display().to_string()), "{steam}");
+        f.quit_steam();
+    }
+}
+
+// A first build whose Wine files can't all be put in the app leaves a plain
+// shell-script app with nothing that passes for a native one, and both the
+// terminal and the app itself then start the game directly.
+#[test]
+fn failed_native_build_leaves_a_plain_app_on_the_plain_path() {
+    let f = Fixture::with_apps("partial");
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Game.exe\n");
+    fs::create_dir(f.engine().join("lib/wine/x86_64-unix/not-a-file.so")).unwrap();
+    success(f.cli(&["shortcut", "test", "42"]));
+    let contents = f.app().join("Contents");
+    for gone in ["MacOS/wine", "MacOS/wineserver", "MacOS/launch.tmp", "lib", "bin", "share", "Resources/corkscrew-launch", "Resources/corkscrew-launcher", "Resources/corkscrew-engine"] {
+        assert!(fs::symlink_metadata(contents.join(gone)).is_err(), "{gone} left behind");
+    }
+    assert!(fs::read_to_string(contents.join("MacOS/launch")).unwrap().starts_with("#!/bin/sh\n"));
+    let engine = format!("{}\n42\nC:\\Game.exe\n", f.engine().join("bin/wine").display());
+    success(f.cli(&["launch", "test", "42"]));
+    assert_eq!(f.read("last-game"), engine);
+    fs::remove_file(f.0.join("last-game")).unwrap();
+    success(f.apps(&contents.join("MacOS/launch")).output().unwrap());
+    assert_eq!(f.read("last-game"), engine);
     f.quit_steam();
 }
