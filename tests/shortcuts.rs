@@ -1,0 +1,232 @@
+use std::fs;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const STEAM: &str = "bottles/test/drive_c/Program Files (x86)/Steam";
+const STAMP: &str = "Contents/Resources/corkscrew-engine";
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("corkscrew-{label}-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let f = Self(root);
+        f.write("bottles/test/system.reg", "");
+        f.write("bottles/test/corkscrew.conf", "engine=fixture\n");
+        f.write(&format!("{STEAM}/steam.exe"), "");
+        f.write(
+            &format!("{STEAM}/steamapps/appmanifest_42.acf"),
+            "\"appid\" \"42\"\n\"name\" \"Test Game\"\n",
+        );
+        fs::create_dir_all(f.0.join("template-test/Test.app/Contents/Frameworks")).unwrap();
+        for (path, contents) in [
+            ("bin/wine", "#!/bin/sh\nexit 0\n"),
+            ("bin/wineserver", ""),
+            ("lib/wine/x86_64-unix/ntdll.so", "one"),
+        ] {
+            let p = f.engine().join(path);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, contents).unwrap();
+        }
+        fs::set_permissions(
+            f.engine().join("bin/wine"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        f
+    }
+
+    fn write(&self, relative: &str, s: &str) {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, s).unwrap();
+    }
+
+    fn engine(&self) -> PathBuf {
+        self.0.join("engines/fixture/wswine.bundle")
+    }
+    fn app(&self) -> PathBuf {
+        self.0.join("Applications/Test Game.app")
+    }
+    fn command(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env("CORKSCREW_ROOT", &self.0)
+            .env("HOME", &self.0)
+            .env_remove("CORKSCREW_SHORTCUT");
+        let mut paths = vec![self.0.join("tools")];
+        paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        cmd.env("PATH", std::env::join_paths(paths).unwrap());
+        cmd
+    }
+    fn build(&self) -> Output {
+        self.command(Path::new(env!("CARGO_BIN_EXE_corkscrew")))
+            .args(["shortcut", "test", "42"])
+            .output()
+            .unwrap()
+    }
+    fn launch(&self) -> Output {
+        self.command(&self.app().join("Contents/MacOS/launch"))
+            .output()
+            .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn success(out: Output) {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn interrupted_legacy_swap_recovers_even_when_next_build_fails() {
+    let f = Fixture::new("recover");
+    success(f.build());
+    let old = f.app().with_file_name(".Test Game.app.old");
+    fs::rename(f.app(), &old).unwrap();
+    fs::remove_file(f.engine().join("bin/wine")).unwrap();
+    assert!(!f.build().status.success());
+    assert!(f.app().join("Contents/MacOS/launch").is_file());
+    assert!(!old.exists());
+}
+
+#[test]
+fn foreign_backup_is_preserved() {
+    let f = Fixture::new("foreign");
+    let old = f.app().with_file_name(".Test Game.app.old");
+    fs::create_dir_all(&old).unwrap();
+    fs::write(old.join("keep"), "mine").unwrap();
+    assert!(!f.build().status.success());
+    assert!(old.join("keep").is_file());
+    assert!(!f.app().exists());
+}
+
+#[test]
+fn concurrent_rebuilds_install_one_complete_bundle() {
+    let f = Fixture::new("concurrent");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| f.build());
+        success(f.build());
+        success(first.join().unwrap());
+    });
+    success(f.launch());
+    assert_eq!(fs::read_dir(f.app().parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn dock_launcher_refreshes_changed_engine_and_preserves_icon_and_settings() {
+    let f = Fixture::new("upgrade");
+    success(f.build());
+    let app = f.app();
+    let lib = "lib/wine/x86_64-unix/ntdll.so";
+    let icon = app.join("Contents/Resources/AppIcon.icns");
+    fs::write(&icon, b"icon").unwrap();
+    let conf = "engine=fixture\ngame.42.renderer=dxmt\n";
+    f.write("bottles/test/corkscrew.conf", conf);
+    let original = fs::metadata(&app).unwrap().ino();
+    success(f.launch());
+    assert_eq!(fs::metadata(&app).unwrap().ino(), original);
+    fs::write(f.engine().join("replacement"), "two").unwrap();
+    fs::rename(f.engine().join("replacement"), f.engine().join(lib)).unwrap();
+    assert_eq!(
+        fs::read_to_string(app.join("Contents").join(lib)).unwrap(),
+        "one"
+    );
+    success(f.launch());
+    assert_eq!(
+        fs::read_to_string(app.join("Contents").join(lib)).unwrap(),
+        "two"
+    );
+    assert_ne!(fs::metadata(&app).unwrap().ino(), original);
+    assert_eq!(fs::read_to_string(icon).unwrap(), "icon");
+    assert_eq!(
+        fs::read_to_string(f.0.join("bottles/test/corkscrew.conf")).unwrap(),
+        conf
+    );
+}
+
+#[test]
+fn unstamped_launcher_migrates_and_failed_refresh_preserves_previous_bundle() {
+    let f = Fixture::new("migrate");
+    success(f.build());
+    let app = f.app();
+    fs::remove_file(app.join(STAMP)).unwrap();
+    success(f.launch());
+    let stamp = fs::read_to_string(app.join(STAMP)).unwrap();
+    let inode = fs::metadata(&app).unwrap().ino();
+    symlink("missing", f.engine().join("lib/wine/x86_64-unix/broken")).unwrap();
+    assert!(!f.launch().status.success());
+    assert_eq!(fs::metadata(&app).unwrap().ino(), inode);
+    assert_eq!(fs::read_to_string(app.join(STAMP)).unwrap(), stamp);
+}
+
+#[test]
+fn direct_game_uses_icon_loader_on_cold_start_and_running_steam_host_on_warm_start() {
+    let f = Fixture::new("direct");
+    let wine = r#"#!/bin/sh
+case "$1" in
+  *steam.exe)
+    touch "$CORKSCREW_ROOT/running"
+    printf 'Client version: 2\nSetLoginState: Success\n' >> "$(dirname "$1")/logs/steamui_login.txt"
+    ;;
+  *) printf '%s\n%s\n%s\n' "$0" "$SteamAppId" "$1" > "$CORKSCREW_ROOT/last-game" ;;
+esac
+"#;
+    fs::write(f.engine().join("bin/wine"), wine).unwrap();
+    f.write(
+        "tools/ps",
+        r#"#!/bin/sh
+test -f "$CORKSCREW_ROOT/running" || exit 0
+case "$*" in
+  *-p*) echo 'corkscrew steam test --wait' ;;
+  *) echo "00:42 $CORKSCREW_ROOT/bottles/test/drive_c/Program Files (x86)/Steam/steam.exe" ;;
+esac
+"#,
+    );
+    fs::set_permissions(f.0.join("tools/ps"), fs::Permissions::from_mode(0o755)).unwrap();
+    f.write(
+        "bottles/test/corkscrew.conf",
+        "engine=fixture\nexe.42=C:\\Game.exe\n",
+    );
+    f.write("bottles/test/drive_c/Game.exe", "");
+    f.write(
+        &format!("{STEAM}/logs/steamui_login.txt"),
+        "Client version: 1\nSetLoginState: Success\n",
+    );
+    success(f.build());
+    success(f.launch());
+    let last_game = f.0.join("last-game");
+    let record = fs::read_to_string(&last_game).unwrap();
+    assert!(
+        record.contains("/Test Game.app/Contents/MacOS/wine\n42\nC:\\Game.exe\n"),
+        "{record}"
+    );
+    let host = f.0.join("Applications/Corkscrew.app");
+    fs::rename(f.app(), &host).unwrap();
+    success(f.build());
+    f.write(
+        "bottles/test/steam-app",
+        &format!("{}\n12345\n", host.display()),
+    );
+    success(f.launch());
+    let record = fs::read_to_string(&last_game).unwrap();
+    assert!(
+        record.contains("/Corkscrew.app/Contents/MacOS/wine\n42\nC:\\Game.exe\n"),
+        "{record}"
+    );
+    fs::remove_file(host.join(STAMP)).unwrap();
+    fs::remove_file(&last_game).unwrap();
+    let refused = f.launch();
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("quit Steam"));
+    assert!(!last_game.exists());
+}

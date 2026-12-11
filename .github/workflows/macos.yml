@@ -1,0 +1,24 @@
+name: macOS
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test and build on Apple Silicon
+        run: |
+          test "$(uname -m)" = arm64
+          cargo test --locked
+          cargo build --locked --release
+          tar -czf corkscrew-macos-arm64.tar.gz -C target/release corkscrew
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corkscrew-macos-arm64
+          path: corkscrew-macos-arm64.tar.gz
