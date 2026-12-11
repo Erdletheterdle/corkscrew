@@ -483,10 +483,13 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
         c.current_dir(dir);
     }
     c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    // Wait for the game: macOS ends everything a shortcut started as soon as
-    // the shortcut's own process exits.
-    c.status().map_err(|e| format!("couldn't start {win_exe}: {e}"))?;
-    Ok(())
+    // Become the game instead of starting it as a child. macOS ends everything
+    // a shortcut started once the shortcut's own process exits, and it only
+    // treats the game as the shortcut's app (Game Mode needs that) when the
+    // game is that very process.
+    use std::os::unix::process::CommandExt;
+    let e = c.exec();
+    Err(format!("couldn't start {win_exe}: {e}"))
 }
 
 fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
@@ -531,7 +534,7 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
     fs::create_dir_all(app.join("Contents")).map_err(|e| e.to_string())?;
     let has_icon = shortcut_icon(&b, appid, &app);
     // The bottle name and app id are checked to be shell-safe.
-    write_app(&app, game, &format!("{name}.{appid}"), has_icon, &format!("exec {} launch {name} {appid}\n", me_quoted()?))?;
+    write_app(&app, game, &format!("{name}.{appid}"), has_icon, true, &format!("exec {} launch {name} {appid}\n", me_quoted()?))?;
     println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
     Ok(0)
 }
@@ -543,14 +546,17 @@ fn me_quoted() -> Res<String> {
 }
 
 /// Fill in an app bundle: `Info.plist` and a `launch` shell script with the
-/// given body. `has_icon` says `Contents/Resources/AppIcon.icns` is there.
-fn write_app(app: &Path, title: &str, id: &str, has_icon: bool, script: &str) -> Res<()> {
+/// given body. `has_icon` says `Contents/Resources/AppIcon.icns` is there;
+/// `is_game` marks the app as a game, which macOS wants before it will turn
+/// Game Mode on for it.
+fn write_app(app: &Path, title: &str, id: &str, has_icon: bool, is_game: bool, script: &str) -> Res<()> {
     let macos = app.join("Contents/MacOS");
     fs::create_dir_all(&macos).map_err(|e| format!("can't make {}: {e}", app.display()))?;
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{id}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n{icon}</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{id}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n{icon}{game}</dict></plist>\n",
         n = xml_escape(title),
         icon = if has_icon { "<key>CFBundleIconFile</key><string>AppIcon</string>\n" } else { "" },
+        game = if is_game { "<key>LSApplicationCategoryType</key><string>public.app-category.games</string>\n<key>LSSupportsGameMode</key><true/>\n" } else { "" },
     );
     fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
     let launcher = macos.join("launch");
@@ -579,7 +585,7 @@ fn cmd_app(name: &str) -> Res<i32> {
         "{me} steam {name}\nup() {{ ps ax -o command= | grep -q '[S]team/steam.exe'; }}\nn=0; until up || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done\nwhile up; do sleep 1; done\n",
         me = me_quoted()?,
     );
-    write_app(&app, "Corkscrew", "app", true, &script)?;
+    write_app(&app, "Corkscrew", "app", true, false, &script)?;
     println!("made {} (starts Steam in '{name}')", app.display());
     Ok(0)
 }
