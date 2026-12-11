@@ -490,10 +490,12 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
     let app = Path::new(&home).join("Applications").join(format!("{}.app", app_file_name(game)));
     let macos = app.join("Contents/MacOS");
     fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
+    let has_icon = shortcut_icon(&b, appid, &app);
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{bottle}.{appid}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{bottle}.{appid}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n{icon}</dict></plist>\n",
         n = xml_escape(game),
         bottle = name,
+        icon = if has_icon { "<key>CFBundleIconFile</key><string>AppIcon</string>\n" } else { "" },
     );
     fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
     // The bottle name and app id are checked to be shell-safe; the tool's own
@@ -503,8 +505,41 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
     fs::write(&launcher, script).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    println!("made {}", app.display());
+    // Finder keeps the old icon until the app's date changes.
+    let _ = Command::new("touch").arg(&app).status();
+    println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
     Ok(0)
+}
+
+/// Steam's own icon for a game: `steam/games/<hash>.ico`, where `<hash>` is
+/// also the name of the small `.jpg` in that game's library cache folder.
+fn steam_icon(b: &Bottle, appid: &str) -> Option<PathBuf> {
+    let steam = b.dir.join(STEAM_EXE).with_file_name("");
+    let cache = steam.join("appcache/librarycache").join(appid);
+    read_dir(&cache).ok()?.iter().filter(|p| p.extension().is_some_and(|e| e == "jpg")).find_map(|p| {
+        let ico = steam.join("steam/games").join(p.file_stem()?).with_extension("ico");
+        ico.is_file().then_some(ico)
+    })
+}
+
+/// Put the game's Steam icon in the shortcut as `Resources/AppIcon.icns`.
+/// False when Steam has no icon for it or macOS can't convert it.
+fn shortcut_icon(b: &Bottle, appid: &str, app: &Path) -> bool {
+    let Some(ico) = steam_icon(b, appid) else { return false };
+    let res = app.join("Contents/Resources");
+    if fs::create_dir_all(&res).is_err() {
+        return false;
+    }
+    let out = res.join("AppIcon.icns");
+    let done = Command::new("sips")
+        .args(["-s", "format", "icns"])
+        .arg(&ico)
+        .arg("--out")
+        .arg(&out)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    done.is_ok_and(|s| s.success()) && out.is_file()
 }
 
 fn cmd_kill(name: &str) -> Res<i32> {
