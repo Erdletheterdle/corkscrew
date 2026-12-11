@@ -477,15 +477,21 @@ fn host_app(b: &Bottle) -> Option<PathBuf> {
     }
 }
 
+/// Says so when Steam is running but not in a live Corkscrew.app: started some
+/// other way, or left behind by an app that died.
+fn note_unhosted(b: &Bottle) {
+    if steam_app_loader(b).is_none() && opener().is_some() {
+        note(&format!("Steam in '{}' is already running outside Corkscrew.app, so games it starts get no Game Mode; quit Steam and start again", b.name));
+    }
+}
+
 /// Start Steam through the bottle's Corkscrew.app, so macOS counts Steam and
 /// every game it starts as that app and can turn Game Mode on. `silent` keeps
 /// Steam's window away. False when Steam is already running or there is no
 /// such app (the reason is told): the caller then starts Steam as before.
 fn start_steam_hosted(b: &Bottle, silent: bool) -> bool {
     if steam_running(b) {
-        if steam_app_loader(b).is_none() && opener().is_some() {
-            note(&format!("Steam in '{}' is already running outside Corkscrew.app, so games it starts get no Game Mode; quit Steam and start again", b.name));
-        }
+        note_unhosted(b);
         return false;
     }
     let (Some(app), Some(open)) = (host_app(b), opener()) else { return false };
@@ -678,6 +684,10 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
         if !start_steam_hosted(b, true) {
             start_steam(b, &["-silent".to_string()])?;
         }
+    } else {
+        // This game still runs from the shortcut's loader; one started later
+        // from Steam's own window wouldn't be in any app.
+        note_unhosted(b);
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
     login::wait(b, &login, previous.as_ref(), &log)?;
