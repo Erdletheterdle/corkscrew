@@ -182,7 +182,12 @@ fn wine_env(prefix: &Path, conf: &BTreeMap<String, String>, contents: &Path) -> 
 }
 
 fn wine_cmd(engine: &Path, prefix: &Path, conf: &BTreeMap<String, String>, tool: &str) -> Res<Command> {
-    let exe = engine.join("bin").join(tool);
+    wine_cmd_at(engine.join("bin").join(tool), prefix, conf)
+}
+
+/// A Wine command that runs the loader at `exe`: the engine's own, or a
+/// shortcut's copy of it.
+fn wine_cmd_at(exe: PathBuf, prefix: &Path, conf: &BTreeMap<String, String>) -> Res<Command> {
     if !exe.is_file() {
         return Err(format!("Wine build missing: {}", exe.display()));
     }
@@ -474,7 +479,12 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
         std::thread::sleep(std::time::Duration::from_secs(8));
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
-    let mut c = wine_cmd(&b.engine(), &b.dir, &game_conf(&b.conf, appid), "wine")?;
+    // Started from a shortcut, run the shortcut's own copy of the Wine loader:
+    // macOS only counts the game as that app (Game Mode needs it) when the
+    // running program is inside the app.
+    let own = std::env::var_os(SHORTCUT_ENV).map(|app| Path::new(&app).join("Contents/MacOS/wine")).filter(|p| p.is_file());
+    let mut c = wine_cmd_at(own.unwrap_or_else(|| b.engine().join("bin/wine")), &b.dir, &game_conf(&b.conf, appid))?;
+    c.env_remove(SHORTCUT_ENV);
     // The Windows path, not the Mac one: given the Mac path Wine runs the game
     // from its Z: drive, and Unreal games then exit at once.
     c.arg(win_exe).args(b.get(&format!("args.{appid}"), "").split_whitespace());
@@ -535,8 +545,58 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
     let has_icon = shortcut_icon(&b, appid, &app);
     // The bottle name and app id are checked to be shell-safe.
     write_app(&app, game, &format!("{name}.{appid}"), has_icon, true, &format!("exec {} launch {name} {appid}\n", me_quoted()?))?;
+    if let Err(e) = shortcut_programs(&b, &app, name, appid) {
+        eprintln!("note: {e}; the shortcut works, but macOS won't see it as a game");
+    }
     println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
     Ok(0)
+}
+
+/// Set by a shortcut's launcher: the shortcut's `.app` folder.
+const SHORTCUT_ENV: &str = "CORKSCREW_SHORTCUT";
+/// In a shortcut's `Contents/Resources`: this program's path, the bottle and
+/// the app id, one per line.
+const SHORTCUT_FILE: &str = "corkscrew-launch";
+
+/// Make a shortcut a real program instead of a shell script. macOS lists an
+/// app as a game only when its launcher is a compiled program, and counts the
+/// game as that app only when the running program is inside it. So the
+/// launcher becomes a copy of corkscrew (see `shortcut_stub`), and the bundle
+/// gets its own copy of the Wine loader, with links to the engine's folders
+/// that the loader looks for beside itself.
+fn shortcut_programs(b: &Bottle, app: &Path, name: &str, appid: &str) -> Res<()> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let contents = app.join("Contents");
+    let err = |what: &str, e: std::io::Error| format!("couldn't set up {what} in the shortcut: {e}");
+    fs::create_dir_all(contents.join("Resources")).map_err(|e| err("Resources", e))?;
+    fs::write(contents.join("Resources").join(SHORTCUT_FILE), format!("{}\n{name}\n{appid}\n", me.display())).map_err(|e| err("the launch file", e))?;
+    let engine = b.engine();
+    fs::copy(engine.join("bin/wine"), contents.join("MacOS/wine")).map_err(|e| err("Wine", e))?;
+    for dir in ["lib", "share"] {
+        let link = contents.join(dir);
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(engine.join(dir), &link).map_err(|e| err(dir, e))?;
+    }
+    // Last, so a failure above leaves the working shell-script launcher.
+    let launcher = contents.join("MacOS/launch");
+    let _ = fs::remove_file(&launcher);
+    fs::copy(&me, &launcher).map_err(|e| err("the launcher", e))?;
+    Ok(())
+}
+
+/// When this program is a shortcut's launcher (a copy of corkscrew at
+/// `X.app/Contents/MacOS/launch`), hand over to the real corkscrew to start
+/// the shortcut's game. Returns only when it isn't one, or that fails.
+fn shortcut_stub() {
+    let Ok(me) = std::env::current_exe() else { return };
+    let Some(app) = me.parent().filter(|p| p.ends_with("Contents/MacOS")).and_then(|p| p.parent()).and_then(|p| p.parent()) else { return };
+    let Ok(text) = fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)) else { return };
+    let mut lines = text.lines();
+    let (Some(real), Some(name), Some(appid)) = (lines.next(), lines.next(), lines.next()) else { return };
+    use std::os::unix::process::CommandExt;
+    let e = Command::new(real).args(["launch", name, appid]).env(SHORTCUT_ENV, app).exec();
+    eprintln!("corkscrew: couldn't start {real}: {e}");
+    exit(1);
 }
 
 /// This program's own path, in single quotes for a shell script.
@@ -652,6 +712,7 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew kill NAME                  stop everything running in a bottle";
 
 fn main() {
+    shortcut_stub();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match a.as_slice() {
