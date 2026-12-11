@@ -399,6 +399,11 @@ fn cmd_steam(name: &str, install: bool) -> Res<i32> {
 fn cmd_steam_wait(name: &str) -> Res<i32> {
     let b = Bottle::open(name)?;
     start_steam_from(&b, &[], own_loader().unwrap_or_else(|| b.engine().join("bin/wine")))?;
+    let marker = b.dir.join(STEAM_APP_FILE);
+    match std::env::var(SHORTCUT_ENV) {
+        Ok(app) if own_loader().is_some() => drop(fs::write(&marker, app)),
+        _ => drop(fs::remove_file(&marker)),
+    }
     let second = std::time::Duration::from_secs(1);
     for _ in 0..60 {
         if steam_running(&b) {
@@ -409,6 +414,7 @@ fn cmd_steam_wait(name: &str) -> Res<i32> {
     while steam_running(&b) {
         std::thread::sleep(second);
     }
+    let _ = fs::remove_file(&marker);
     Ok(0)
 }
 
@@ -485,29 +491,64 @@ fn steam_running(b: &Bottle) -> bool {
     Command::new("ps").args(["ax", "-o", "command="]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&steam))
 }
 
+/// How many seconds the bottle's newest steam.exe has been running.
+fn steam_age(b: &Bottle) -> Option<u64> {
+    let steam = b.dir.join(STEAM_EXE).display().to_string();
+    let out = Command::new("ps").args(["ax", "-o", "etime=,command="]).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&steam)).filter_map(|l| etime_secs(l.split_whitespace().next()?)).min()
+}
+
+/// Seconds from ps's elapsed time, `[[DD-]HH:]MM:SS`.
+fn etime_secs(t: &str) -> Option<u64> {
+    let (days, rest) = t.split_once('-').map_or(Some((0, t)), |(d, r)| Some((d.parse::<u64>().ok()?, r)))?;
+    rest.split(':').try_fold(0, |s, p| Some(s * 60 + p.parse::<u64>().ok()?)).map(|s| s + days * 86400)
+}
+
+/// Whether Steam's login log shows its latest start as signed in.
+fn steam_signed_in(log: &str) -> bool {
+    let session = log.rfind("Client version:").map_or(log, |i| &log[i..]);
+    session.contains("SetLoginState: Success")
+}
+
 /// Start a game's own program instead of asking Steam to start it. Some games'
 /// launcher programs fail under Wine (a runtime check, a web launcher) while
 /// the game itself runs. Steam has to be up first so the game finds its owner.
 fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
     let exe = win_to_unix(&b.dir, win_exe).filter(|p| p.is_file()).ok_or(format!("exe.{appid} isn't a program in '{}': {win_exe}", b.name))?;
+    // Steam needs to be signed in before a game can ask it who owns it; a game
+    // started sooner sits on its loading screen. Steam's login log says when.
+    let login = b.dir.join(STEAM_EXE).with_file_name("logs/steamui_login.txt");
+    let mut from = 0;
     if !steam_running(b) {
+        from = fs::metadata(&login).map(|m| m.len() as usize).unwrap_or(0);
         start_steam(b, &["-silent".to_string()])?;
-        // Steam needs to sign in before a game can ask it who owns it.
-        let ready = b.dir.join(STEAM_EXE).with_file_name("logs/steamui_login.txt");
-        let before = fs::metadata(&ready).and_then(|m| m.modified()).ok();
-        for _ in 0..120 {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            if fs::metadata(&ready).and_then(|m| m.modified()).ok() != before {
-                break;
-            }
+    }
+    let mut waited = false;
+    for _ in 0..120 {
+        let text = fs::read(&login).map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
+        // The log has to be from this Steam, not left signed in by the last one.
+        let fresh = match (steam_age(b), fs::metadata(&login).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())) {
+            (Some(steam), Some(log)) => log.as_secs() <= steam,
+            _ => false,
+        };
+        if fresh && steam_signed_in(text.get(from..).unwrap_or(&text)) {
+            break;
         }
-        std::thread::sleep(std::time::Duration::from_secs(8));
+        waited = true;
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    if waited {
+        std::thread::sleep(std::time::Duration::from_secs(3));
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
     // Started from a shortcut, run the shortcut's own copy of the Wine loader:
     // macOS only counts the game as that app (Game Mode needs it) when the
     // running program is inside the app.
-    let mut c = wine_cmd_at(own_loader().unwrap_or_else(|| b.engine().join("bin/wine")), &b.dir, &game_conf(&b.conf, appid))?;
+    // While Corkscrew.app has Steam running, macOS turns Game Mode off for a
+    // game run from a shortcut's loader but on for one run from the app's, so
+    // use the app's then.
+    let steam_app = fs::read_to_string(b.dir.join(STEAM_APP_FILE)).ok().map(|p| Path::new(p.trim()).join("Contents/MacOS/wine")).filter(|p| p.is_file() && steam_running(b));
+    let mut c = wine_cmd_at(steam_app.or_else(own_loader).unwrap_or_else(|| b.engine().join("bin/wine")), &b.dir, &game_conf(&b.conf, appid))?;
     c.env_remove(SHORTCUT_ENV);
     // The Windows path, not the Mac one: given the Mac path Wine runs the game
     // from its Z: drive, and Unreal games then exit at once.
@@ -581,6 +622,9 @@ const SHORTCUT_ENV: &str = "CORKSCREW_SHORTCUT";
 /// In a shortcut's `Contents/Resources`: this program's path, then the
 /// arguments to run it with, one per line.
 const SHORTCUT_FILE: &str = "corkscrew-launch";
+
+/// In a bottle while Corkscrew.app has Steam running there: the app's path.
+const STEAM_APP_FILE: &str = "steam-app";
 
 /// The Wine loader inside the shortcut that started this program, if any.
 fn own_loader() -> Option<PathBuf> {
@@ -864,6 +908,18 @@ mod tests {
         let plain: BTreeMap<_, _> = wine_env(Path::new("/b"), &BTreeMap::new(), Path::new("/t")).into_iter().collect();
         assert_eq!(plain["WINEMSYNC"], "1");
         assert!(!plain.keys().any(|k| k.starts_with("WINEDLLPATH")));
+    }
+
+    #[test]
+    fn steam_login_log() {
+        let done = "Client version: 1\n[ None ] Starting login\n[ WaitingForLibraryReady ] SetLoginState: Success - OK\n";
+        assert!(steam_signed_in(done));
+        // A new start after an old signed-in one isn't signed in yet.
+        assert!(!steam_signed_in(&format!("{done}\nClient version: 1\n[ None ] Starting login\n")));
+        assert!(!steam_signed_in(""));
+        assert_eq!(etime_secs("01:05"), Some(65));
+        assert_eq!(etime_secs("2-01:00:05"), Some(2 * 86400 + 3605));
+        assert_eq!(etime_secs("x"), None);
     }
 
     #[test]
