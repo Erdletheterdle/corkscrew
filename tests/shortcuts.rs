@@ -268,3 +268,133 @@ fn custom_root_ignores_installed_apps() {
     );
     assert!(!f.app().exists());
 }
+
+// A stand-in for macOS's `open`: runs the app's launcher with the same
+// environment, in the background unless -W, and like `open -W` reports
+// success whatever the app did.
+const OPEN: &str = r#"#!/bin/sh
+wait=0
+while :; do case "$1" in -W) wait=1; shift ;; -g) shift ;; *) break ;; esac; done
+app=$1; shift
+[ "$1" = --args ] && shift
+if [ $wait = 1 ]; then "$app/Contents/MacOS/launch" "$@"; exit 0; fi
+"$app/Contents/MacOS/launch" "$@" >/dev/null 2>&1 &
+"#;
+
+impl Fixture {
+    // Apps on: a fake `open`, a fake Wine that records which loader ran Steam
+    // and the game, and a fake `ps` that shows Steam once it has started.
+    fn with_apps(label: &str) -> Self {
+        let f = Self::new(label);
+        let wine = r#"#!/bin/sh
+case "$1" in
+  *steam.exe)
+    case " $* " in *" -applaunch "*) printf '%s\n' "$*" > "$CORKSCREW_ROOT/asked"; exit 0 ;; esac
+    printf '%s\n%s\n' "$0" "$*" > "$CORKSCREW_ROOT/steam-loader"
+    printf 'Client version: 2\nSetLoginState: Success\n' >> "$(dirname "$1")/logs/steamui_login.txt"
+    touch "$CORKSCREW_ROOT/running"
+    ;;
+  *) printf '%s\n%s\n%s\n' "$0" "$SteamAppId" "$1" > "$CORKSCREW_ROOT/last-game" ;;
+esac
+"#;
+        fs::write(f.engine().join("bin/wine"), wine).unwrap();
+        let ps = r#"#!/bin/sh
+test -f "$CORKSCREW_ROOT/running" || exit 0
+case "$*" in
+  *-p*) echo 'corkscrew steam test --wait' ;;
+  *) echo "00:01 $CORKSCREW_ROOT/bottles/test/drive_c/Program Files (x86)/Steam/steam.exe" ;;
+esac
+"#;
+        for (tool, text) in [("ps", ps), ("open", OPEN)] {
+            f.write(&format!("tools/{tool}"), text);
+            fs::set_permissions(f.0.join("tools").join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        f.write(&format!("{STEAM}/logs/steamui_login.txt"), "Client version: 1\nSetLoginState: Success\n");
+        f.write("bottles/test/drive_c/Game.exe", "");
+        f
+    }
+    fn apps(&self, program: &Path) -> Command {
+        let mut cmd = self.command(program);
+        cmd.env("CORKSCREW_OPEN", self.0.join("tools/open"));
+        cmd
+    }
+    fn cli(&self, args: &[&str]) -> Output {
+        self.apps(Path::new(env!("CARGO_BIN_EXE_corkscrew"))).args(args).output().unwrap()
+    }
+    fn read(&self, file: &str) -> String {
+        fs::read_to_string(self.0.join(file)).unwrap_or_default()
+    }
+    // Steam "quits", so the host app's waiting process ends.
+    fn quit_steam(&self) {
+        let _ = fs::remove_file(self.0.join("running"));
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+}
+
+// An icon opened with nothing running starts Steam inside Corkscrew.app
+// (made for it), so a game later started from Steam's window is in the app
+// too; the icon's own game runs from that app's loader.
+#[test]
+fn cold_icon_starts_steam_in_the_host_app() {
+    let f = Fixture::with_apps("coldicon");
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Game.exe\n");
+    success(f.cli(&["shortcut", "test", "42"]));
+    success(f.apps(&f.app().join("Contents/MacOS/launch")).output().unwrap());
+    let host = "/Applications/Corkscrew.app/Contents/MacOS/wine\n";
+    let steam = f.read("steam-loader");
+    assert!(steam.contains(host) && steam.contains("-silent"), "{steam}");
+    let game = f.read("last-game");
+    assert!(game.contains(host) && game.contains("\n42\nC:\\Game.exe\n"), "{game}");
+    f.quit_steam();
+}
+
+// The same for an icon of a game that Steam starts: Steam comes up in
+// Corkscrew.app, then is asked for the game.
+#[test]
+fn cold_icon_without_exe_asks_the_hosted_steam() {
+    let f = Fixture::with_apps("coldsteam");
+    success(f.cli(&["shortcut", "test", "42"]));
+    success(f.apps(&f.app().join("Contents/MacOS/launch")).output().unwrap());
+    assert!(f.read("steam-loader").contains("/Applications/Corkscrew.app/Contents/MacOS/wine\n"), "{}", f.read("steam-loader"));
+    assert!(f.read("asked").contains("-applaunch 42"), "{}", f.read("asked"));
+    f.quit_steam();
+}
+
+// `launch` from a terminal goes through the game's icon, and still fails
+// when the icon couldn't start the game, though `open -W` says all is well.
+#[test]
+fn cli_launch_reports_a_failure_inside_the_shortcut() {
+    let f = Fixture::with_apps("clifail");
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Missing.exe\n");
+    let out = f.cli(&["launch", "test", "42"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("exe.42 isn't a program"), "{err}");
+    assert!(!f.0.join("last-game").exists());
+
+    f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Game.exe\n");
+    success(f.cli(&["launch", "test", "42"]));
+    assert!(f.read("last-game").contains("\n42\nC:\\Game.exe\n"));
+    f.quit_steam();
+}
+
+// Corkscrew.app taken by another bottle: say so, and start Steam as before.
+#[test]
+fn host_app_of_another_bottle_is_reported() {
+    let f = Fixture::with_apps("collision");
+    let host = "Applications/Corkscrew.app/Contents";
+    f.write(&format!("{host}/Info.plist"), "<string>local.corkscrew.app</string>");
+    f.write(&format!("{host}/Resources/corkscrew-launch"), "/nowhere/corkscrew\nsteam\nother\n--wait\n");
+    f.write(&format!("{host}/MacOS/wine"), "");
+    let out = f.cli(&["steam", "test"]);
+    success(out.clone());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("another bottle"));
+    for _ in 0..50 {
+        if f.0.join("steam-loader").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(f.read("steam-loader").starts_with(&f.engine().join("bin/wine").display().to_string()));
+    f.quit_steam();
+}

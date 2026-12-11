@@ -393,7 +393,12 @@ fn cmd_steam(name: &str, install: bool) -> Res<i32> {
     if !steam.is_file() {
         return Err(format!("Steam isn't in '{name}' (try: corkscrew steam {name} --install)"));
     }
-    if !start_steam_hosted(&b) {
+    if start_steam_hosted(&b, false) {
+        // It was opened behind other windows; a bare `steam` wants it in front.
+        if let (Some(open), Some(app)) = (opener(), host_app(&b)) {
+            let _ = Command::new(open).arg(&app).status();
+        }
+    } else {
         start_steam(&b, &[])?;
     }
     println!("Steam is starting in '{name}' (log: {})", b.dir.join("corkscrew.log").display());
@@ -414,48 +419,74 @@ fn pick_host(places: &[(bool, String, bool)], bottle: &str) -> Result<usize, boo
     places.iter().position(|(_, launch, wine)| *wine && launches(launch, &["steam", bottle, "--wait"])).ok_or(places.iter().any(|(there, ..)| *there))
 }
 
-/// corkscrew's apps aren't looked for or made under a custom
-/// `CORKSCREW_ROOT`: that's a test setup, and the apps in the user's
-/// Applications folders belong to the real one.
-fn apps_off() -> bool {
-    std::env::var_os("CORKSCREW_ROOT").is_some()
+/// The program that opens an app: macOS's `open`. Under a custom
+/// `CORKSCREW_ROOT` (a test setup) there is none, so corkscrew's apps are
+/// neither looked for nor made: an app opened by macOS wouldn't know about
+/// that root. A test names a stand-in with `CORKSCREW_OPEN`.
+fn opener() -> Option<PathBuf> {
+    match std::env::var_os("CORKSCREW_OPEN") {
+        Some(p) => Some(p.into()),
+        None if std::env::var_os("CORKSCREW_ROOT").is_some() => None,
+        None => Some("/usr/bin/open".into()),
+    }
+}
+
+/// Where Corkscrew.app can be: `/Applications` (not under a custom root, which
+/// keeps to its own `HOME`), then `~/Applications`.
+fn host_places() -> Vec<PathBuf> {
+    let mut places = Vec::new();
+    if std::env::var_os("CORKSCREW_ROOT").is_none() {
+        places.push(PathBuf::from("/Applications/Corkscrew.app"));
+    }
+    places.extend(std::env::var("HOME").ok().map(|home| Path::new(&home).join("Applications/Corkscrew.app")));
+    places
+}
+
+/// Tell the user why Game Mode won't apply. A shortcut has no terminal, so
+/// there it is also a notification.
+fn note(msg: &str) {
+    eprintln!("note: {msg}");
+    if std::env::var_os(SHORTCUT_ENV).is_some() && std::env::var_os("CORKSCREW_ROOT").is_none() {
+        let script = format!("display notification \"{}\" with title \"Corkscrew\"", msg.replace(['"', '\\'], "'"));
+        let _ = Command::new("/usr/bin/osascript").args(["-e", &script]).output();
+    }
 }
 
 /// The Corkscrew.app that starts Steam in this bottle, made when there is no
 /// Corkscrew.app at all. Says so when the one there is another bottle's.
 fn host_app(b: &Bottle) -> Option<PathBuf> {
-    if apps_off() {
-        return None;
-    }
-    let home = std::env::var("HOME").ok()?;
-    let places = [PathBuf::from("/Applications/Corkscrew.app"), Path::new(&home).join("Applications/Corkscrew.app")];
+    opener()?;
+    let places = host_places();
     let look = |app: &PathBuf| (app.exists(), fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)).unwrap_or_default(), app.join("Contents/MacOS/wine").is_file());
-    match pick_host(&places.each_ref().map(look), &b.name) {
+    match pick_host(&places.iter().map(look).collect::<Vec<_>>(), &b.name) {
         Ok(i) => Some(places[i].clone()),
         Err(true) => {
-            eprintln!("note: Corkscrew.app starts Steam in another bottle, so Steam in '{0}' runs outside it and its games get no Game Mode (to use it for this bottle: corkscrew app {0})", b.name);
+            note(&format!("Corkscrew.app starts Steam in another bottle, so Steam in '{0}' runs outside it and its games get no Game Mode (to use it for this bottle: corkscrew app {0})", b.name));
             None
         }
-        Err(false) => make_app(b).inspect_err(|e| eprintln!("note: couldn't make Corkscrew.app, so no Game Mode: {e}")).ok().filter(|app| look(app).2),
+        Err(false) => make_app(b).inspect_err(|e| note(&format!("couldn't make Corkscrew.app, so no Game Mode: {e}"))).ok().filter(|app| look(app).2),
     }
 }
 
-/// Start Steam through the bottle's Corkscrew.app when corkscrew was run from
-/// a terminal, so macOS counts Steam and the games it starts as that app and
-/// can turn Game Mode on. False when Steam is already running, this is itself
-/// a shortcut, or there is no such app: the caller then starts Steam as before.
-fn start_steam_hosted(b: &Bottle) -> bool {
-    if std::env::var_os(SHORTCUT_ENV).is_some() {
-        return false;
-    }
+/// Start Steam through the bottle's Corkscrew.app, so macOS counts Steam and
+/// every game it starts as that app and can turn Game Mode on. `silent` keeps
+/// Steam's window away. False when Steam is already running or there is no
+/// such app (the reason is told): the caller then starts Steam as before.
+fn start_steam_hosted(b: &Bottle, silent: bool) -> bool {
     if steam_running(b) {
-        if steam_app_loader(b).is_none() && !apps_off() {
-            eprintln!("note: Steam in '{}' is already running outside Corkscrew.app, so its games get no Game Mode; quit Steam and run this again", b.name);
+        if steam_app_loader(b).is_none() && opener().is_some() {
+            note(&format!("Steam in '{}' is already running outside Corkscrew.app, so games it starts get no Game Mode; quit Steam and start again", b.name));
         }
         return false;
     }
-    let Some(app) = host_app(b) else { return false };
-    if !Command::new("/usr/bin/open").arg(&app).status().is_ok_and(|s| s.success()) {
+    let (Some(app), Some(open)) = (host_app(b), opener()) else { return false };
+    // -g: behind what's in front, which may be the game about to start.
+    let mut open = Command::new(open);
+    open.arg("-g").arg(&app);
+    if silent {
+        open.args(["--args", "-silent"]);
+    }
+    if !open.status().is_ok_and(|s| s.success()) {
         return false;
     }
     for _ in 0..60 {
@@ -471,13 +502,13 @@ fn start_steam_hosted(b: &Bottle) -> bool {
 /// loader, so macOS counts Steam and the games it starts as that app, and
 /// stay until Steam quits, because macOS stops everything an app started
 /// once the app's own process ends.
-fn cmd_steam_wait(name: &str) -> Res<i32> {
+fn cmd_steam_wait(name: &str, extra: &[String]) -> Res<i32> {
     let b = Bottle::open(name)?;
     check_running_host(&b)?;
     refresh_own_shortcut(&b, &["steam", name, "--wait"])?;
     // Steam already running was started some other way, not from this app.
     let ours = !steam_running(&b) && own_loader().is_some();
-    start_steam_from(&b, &[], own_loader().unwrap_or_else(|| b.engine().join("bin/wine")))?;
+    start_steam_from(&b, extra, own_loader().unwrap_or_else(|| b.engine().join("bin/wine"))).map(drop)?;
     let marker = b.dir.join(STEAM_APP_FILE);
     let mine = format!("{}\n{}\n", std::env::var(SHORTCUT_ENV).unwrap_or_default(), std::process::id());
     if ours {
@@ -534,11 +565,11 @@ fn check_running_host(b: &Bottle) -> Res<()> {
 /// Start steam.exe in the bottle with extra arguments. If Steam is already
 /// running there, it hands the arguments to the running copy.
 fn start_steam(b: &Bottle, extra: &[String]) -> Res<()> {
-    start_steam_from(b, extra, b.engine().join("bin/wine"))
+    start_steam_from(b, extra, b.engine().join("bin/wine")).map(drop)
 }
 
 /// `start_steam` with the Wine loader to run it from.
-fn start_steam_from(b: &Bottle, extra: &[String], loader: PathBuf) -> Res<()> {
+fn start_steam_from(b: &Bottle, extra: &[String], loader: PathBuf) -> Res<std::process::Child> {
     let steam = b.dir.join(STEAM_EXE);
     if !steam.is_file() {
         return Err(format!("Steam isn't in '{}' (try: corkscrew steam {} --install)", b.name, b.name));
@@ -548,8 +579,7 @@ fn start_steam_from(b: &Bottle, extra: &[String], loader: PathBuf) -> Res<()> {
     c.env_remove(SHORTCUT_ENV);
     c.arg(&steam).args(b.get("steam_args", "").split_whitespace()).args(extra);
     c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
-    c.spawn().map_err(|e| format!("couldn't start Steam: {e}"))?;
-    Ok(())
+    c.spawn().map_err(|e| format!("couldn't start Steam: {e}"))
 }
 
 /// The value of `"key"  "value"` in a Steam .acf file.
@@ -634,7 +664,11 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
     let mut previous = None;
     if !steam_running(b) {
         previous = fs::metadata(&login).ok();
-        start_steam(b, &["-silent".to_string()])?;
+        // In Corkscrew.app, so a game started later from Steam's own window
+        // gets Game Mode too.
+        if !start_steam_hosted(b, true) {
+            start_steam(b, &["-silent".to_string()])?;
+        }
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
     login::wait(b, &login, previous.as_ref(), &log)?;
@@ -677,8 +711,18 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
             if let Some(app) = game_app(&b, appid) {
                 println!("launching app {appid} in '{name}' through {} (this waits until the game closes)", app.display());
                 // -W: until the app's process, which becomes the game, ends.
-                let st = Command::new("/usr/bin/open").arg("-W").arg(&app).status().map_err(|e| format!("couldn't open {}: {e}", app.display()))?;
-                return if st.success() { Ok(0) } else { Err(format!("couldn't open {}", app.display())) };
+                // `open` doesn't pass on how that went, so the shortcut
+                // writes what stopped it from starting the game to a file.
+                let status = b.dir.join(format!("launch-status-{}", std::process::id()));
+                let _ = fs::remove_file(&status);
+                let opened = Command::new(opener().ok_or("no way to open apps")?).arg("-W").arg(&app).arg("--args").arg("--status").arg(&status).status();
+                let failed = fs::read_to_string(&status);
+                let _ = fs::remove_file(&status);
+                return match (opened, failed) {
+                    (_, Ok(why)) => Err(why),
+                    (Ok(st), _) if st.success() => Ok(0),
+                    _ => Err(format!("couldn't open {}", app.display())),
+                };
             }
         }
         println!("launching app {appid} in '{name}' from {exe} (this waits until the game closes)");
@@ -688,15 +732,21 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
     if b.conf.keys().any(|k| game_key(k).is_some_and(|(id, _)| id == appid)) {
         eprintln!("note: the game.{appid}.* settings are not used, because Steam starts this game. Set exe.{appid} to use them.");
     }
-    // From a terminal, bring Steam up inside Corkscrew.app first, then hand
-    // the request to that Steam.
+    // Bring Steam up inside Corkscrew.app first, then hand the request to
+    // that Steam.
     let login = b.dir.join(STEAM_EXE).with_file_name("logs/steamui_login.txt");
     let previous = fs::metadata(&login).ok();
-    if start_steam_hosted(&b) {
+    let hosted = start_steam_hosted(&b, false);
+    if hosted {
         let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
         login::wait(&b, &login, previous.as_ref(), &log)?;
     }
-    start_steam(&b, &["-applaunch".to_string(), appid.to_string()])?;
+    let mut ask = start_steam_from(&b, &["-applaunch".to_string(), appid.to_string()], b.engine().join("bin/wine"))?;
+    if hosted {
+        // It only hands the request to the Steam in Corkscrew.app. Let it
+        // finish: macOS ends what a shortcut started once the shortcut exits.
+        let _ = ask.wait();
+    }
     println!("launching app {appid} in '{name}'");
     Ok(0)
 }
@@ -704,9 +754,7 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
 /// The game's shortcut app, made when it has none. Says so when another app
 /// has its name.
 fn game_app(b: &Bottle, appid: &str) -> Option<PathBuf> {
-    if apps_off() {
-        return None;
-    }
+    opener()?;
     let (_, game) = installed_games(b).into_iter().find(|(id, _)| id == appid)?;
     let app = Path::new(&std::env::var("HOME").ok()?).join("Applications").join(format!("{}.app", app_file_name(&game)));
     let ours = || launches(&fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)).unwrap_or_default(), &["launch", &b.name, appid]) && app.join("Contents/MacOS/wine").is_file();
@@ -714,10 +762,10 @@ fn game_app(b: &Bottle, appid: &str) -> Option<PathBuf> {
         return Some(app);
     }
     if app.exists() {
-        eprintln!("note: {} isn't this game's corkscrew shortcut, so the game runs without Game Mode (remake it: corkscrew shortcut {} {appid})", app.display(), b.name);
+        note(&format!("{} isn't this game's corkscrew shortcut, so the game runs without Game Mode (remake it: corkscrew shortcut {} {appid})", app.display(), b.name));
         return None;
     }
-    cmd_shortcut(&b.name, appid).inspect_err(|e| eprintln!("note: couldn't make the game's shortcut, so no Game Mode: {e}")).ok()?;
+    cmd_shortcut(&b.name, appid).inspect_err(|e| note(&format!("couldn't make the game's shortcut, so no Game Mode: {e}"))).ok()?;
     ours().then_some(app)
 }
 
@@ -861,7 +909,8 @@ fn shortcut_stub() {
     let mut lines = text.lines();
     let Some(real) = lines.next() else { return };
     use std::os::unix::process::CommandExt;
-    let e = Command::new(real).args(lines).env(SHORTCUT_ENV, app).exec();
+    // Then what the app was opened with (`open APP --args ...`).
+    let e = Command::new(real).args(lines).args(std::env::args().skip(1)).env(SHORTCUT_ENV, app).exec();
     eprintln!("corkscrew: couldn't start {real}: {e}");
     exit(1);
 }
@@ -903,15 +952,13 @@ fn cmd_app(name: &str) -> Res<i32> {
 
 fn make_app(b: &Bottle) -> Res<PathBuf> {
     let name = b.name.as_str();
-    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-    let mut app = PathBuf::from("/Applications/Corkscrew.app");
-    // Writable is: a folder can be made there.
-    let probe = app.with_file_name(format!(".corkscrew-write-probe-{}", std::process::id()));
-    if fs::File::create_new(&probe).is_err() {
-        app = Path::new(&home).join("Applications/Corkscrew.app");
-    } else {
-        fs::remove_file(&probe).map_err(|e| e.to_string())?;
-    }
+    // The first place that can be written: a file can be made beside it.
+    let places = host_places();
+    let writable = |app: &&PathBuf| {
+        let probe = app.with_file_name(format!(".corkscrew-write-probe-{}", std::process::id()));
+        fs::File::create_new(&probe).is_ok() && fs::remove_file(&probe).is_ok()
+    };
+    let app = places.iter().find(writable).or(places.last()).ok_or("HOME is not set")?.clone();
     // macOS stops everything an app started as soon as its script ends, so
     // the script waits for Steam to come up and then for it to quit.
     let script = format!(
@@ -1005,10 +1052,14 @@ fn main() {
         ["set", name, key, value] => cmd_set(name, key, value),
         ["unset", name, key] => cmd_unset(name, key),
         ["steam", name, "--install"] => cmd_steam(name, true),
-        ["steam", name, "--wait"] => cmd_steam_wait(name),
+        ["steam", name, "--wait"] => cmd_steam_wait(name, &[]),
+        ["steam", name, "--wait", "-silent"] => cmd_steam_wait(name, &args[3..]),
         ["steam", name] => cmd_steam(name, false),
         ["games", name] => cmd_games(name),
         ["launch", name, appid] => cmd_launch(name, appid),
+        // From a terminal's `launch`, through the game's shortcut: the
+        // terminal reads why it failed from this file.
+        ["launch", name, appid, "--status", file] => cmd_launch(name, appid).inspect_err(|e| drop(fs::write(file, e))),
         ["shortcut", name, appid] => cmd_shortcut(name, appid),
         ["app", name] => cmd_app(name),
         ["kill", name] => cmd_kill(name),
