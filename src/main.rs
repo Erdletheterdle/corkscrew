@@ -118,6 +118,23 @@ fn parse_conf(text: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// `game.APPID.KEY` split into (APPID, KEY).
+fn game_key(k: &str) -> Option<(&str, &str)> {
+    let (id, rest) = k.strip_prefix("game.")?.split_once('.')?;
+    valid_appid(id).then_some((id, rest))
+}
+
+/// A bottle's settings with one game's `game.APPID.*` settings laid over them.
+fn game_conf(conf: &BTreeMap<String, String>, appid: &str) -> BTreeMap<String, String> {
+    let mut out = conf.clone();
+    for (k, v) in conf {
+        if let Some((_, rest)) = game_key(k).filter(|(id, _)| *id == appid) {
+            out.insert(rest.to_string(), v.clone());
+        }
+    }
+    out
+}
+
 // ---- running Wine ----------------------------------------------------------
 
 /// The environment for one bottle, as (name, value) pairs.
@@ -285,7 +302,12 @@ fn cmd_run(name: &str, args: &[String]) -> Res<i32> {
 
 fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
     let mut b = Bottle::open(name)?;
-    match key {
+    // `game.APPID.KEY` sets KEY for one game only.
+    let (game, setting) = match game_key(key) {
+        Some((id, rest)) => (Some(id), rest),
+        None => (None, key),
+    };
+    match setting {
         "renderer" => {
             let known = value == "wined3d" || RENDERERS.iter().any(|(n, _)| *n == value);
             if !known {
@@ -293,6 +315,10 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
             }
             apply_renderer(&b, value)?;
         }
+        k if k.starts_with("env.") && k.len() > 4 => {}
+        // Everything in a bottle shares one Wine server, so the Wine build and
+        // msync can't differ per game.
+        _ if game.is_some() => return Err("per-game settings: game.APPID.renderer, game.APPID.env.NAME".into()),
         "msync" if value == "on" || value == "off" => {}
         "msync" => return Err("msync must be on or off".into()),
         "engine" => {
@@ -300,7 +326,6 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
                 return Err(format!("no Wine build named '{value}'"));
             }
         }
-        k if k.starts_with("env.") && k.len() > 4 => {}
         "steam_args" => {}
         k if k.strip_prefix("exe.").is_some_and(valid_appid) => {
             let unix = win_to_unix(&b.dir, value).ok_or("the program must be a path on the bottle's C: drive, e.g. C:\\Games\\x.exe")?;
@@ -309,11 +334,24 @@ fn cmd_set(name: &str, key: &str, value: &str) -> Res<i32> {
             }
         }
         k if k.strip_prefix("args.").is_some_and(valid_appid) => {}
-        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME, exe.APPID, args.APPID".into()),
+        _ => return Err("settings: renderer, msync, engine, steam_args, env.NAME, exe.APPID, args.APPID, game.APPID.renderer, game.APPID.env.NAME".into()),
     }
     b.conf.insert(key.to_string(), value.to_string());
     b.save()?;
     println!("{name}: {key}={value}");
+    if let Some(id) = game.filter(|id| !b.conf.contains_key(&format!("exe.{id}"))) {
+        println!("note: this applies once exe.{id} is set. A game that Steam starts gets Steam's settings, not its own.");
+    }
+    Ok(0)
+}
+
+fn cmd_unset(name: &str, key: &str) -> Res<i32> {
+    let mut b = Bottle::open(name)?;
+    if b.conf.remove(key).is_none() {
+        return Err(format!("'{name}' has no setting '{key}'"));
+    }
+    b.save()?;
+    println!("{name}: removed {key}");
     Ok(0)
 }
 
@@ -436,7 +474,7 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
         std::thread::sleep(std::time::Duration::from_secs(8));
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
-    let mut c = wine_cmd(&b.engine(), &b.dir, &b.conf, "wine")?;
+    let mut c = wine_cmd(&b.engine(), &b.dir, &game_conf(&b.conf, appid), "wine")?;
     // The Windows path, not the Mac one: given the Mac path Wine runs the game
     // from its Z: drive, and Unreal games then exit at once.
     c.arg(win_exe).args(b.get(&format!("args.{appid}"), "").split_whitespace());
@@ -460,6 +498,9 @@ fn cmd_launch(name: &str, appid: &str) -> Res<i32> {
         println!("launching app {appid} in '{name}' from {exe} (this waits until the game closes)");
         launch_direct(&b, appid, exe)?;
         return Ok(0);
+    }
+    if b.conf.keys().any(|k| game_key(k).is_some_and(|(id, _)| id == appid)) {
+        eprintln!("note: the game.{appid}.* settings are not used, because Steam starts this game. Set exe.{appid} to use them.");
     }
     start_steam(&b, &["-applaunch".to_string(), appid.to_string()])?;
     println!("launching app {appid} in '{name}'");
@@ -598,8 +639,11 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME,
                                         exe.APPID (start that game from this program),
-                                        args.APPID (what to pass it)
-  corkscrew kill NAME                   stop everything running in a bottle";
+                                        args.APPID (what to pass it),
+                                        game.APPID.renderer, game.APPID.env.NAME (one game only;
+                                        needs exe.APPID)
+  corkscrew unset NAME KEY              remove a setting
+  corkscrew kill NAME                  stop everything running in a bottle";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -610,6 +654,7 @@ fn main() {
         ["list"] => cmd_list(),
         ["run", name, ..] => cmd_run(name, &args[2..]),
         ["set", name, key, value] => cmd_set(name, key, value),
+        ["unset", name, key] => cmd_unset(name, key),
         ["steam", name, "--install"] => cmd_steam(name, true),
         ["steam", name] => cmd_steam(name, false),
         ["games", name] => cmd_games(name),
@@ -689,6 +734,24 @@ mod tests {
         let plain: BTreeMap<_, _> = wine_env(Path::new("/b"), &BTreeMap::new(), Path::new("/t")).into_iter().collect();
         assert_eq!(plain["WINEMSYNC"], "1");
         assert!(!plain.keys().any(|k| k.starts_with("WINEDLLPATH")));
+    }
+
+    #[test]
+    fn per_game_settings() {
+        assert_eq!(game_key("game.3115160.env.D3DM_MAX_FPS"), Some(("3115160", "env.D3DM_MAX_FPS")));
+        assert_eq!(game_key("game.3115160.renderer"), Some(("3115160", "renderer")));
+        for bad in ["game.x.renderer", "game.3115160", "renderer", "env.game.1.x"] {
+            assert_eq!(game_key(bad), None, "{bad}");
+        }
+        let conf = parse_conf("renderer=d3dmetal\nenv.A=1\ngame.10.renderer=dxmt\ngame.10.env.A=2\ngame.10.env.B=3\ngame.20.env.A=9\n");
+        let g = game_conf(&conf, "10");
+        assert_eq!((g["renderer"].as_str(), g["env.A"].as_str(), g["env.B"].as_str()), ("dxmt", "2", "3"));
+        let env: BTreeMap<_, _> = wine_env(Path::new("/b"), &g, Path::new("/t")).into_iter().collect();
+        assert_eq!((env["A"].as_str(), env["B"].as_str()), ("2", "3"));
+        assert!(env.contains_key("WINEDLLPATH_DXMT") && !env.contains_key("WINEDLLPATH_D3DMETAL"));
+        let other = game_conf(&conf, "30");
+        assert_eq!((other["renderer"].as_str(), other["env.A"].as_str()), ("d3dmetal", "1"));
+        assert!(!other.contains_key("env.B"));
     }
 
     #[test]

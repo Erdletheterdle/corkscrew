@@ -14,7 +14,9 @@ It drives Sikarugir's free Wine build and helper libraries; it does not bundle t
     corkscrew shortcut NAME APPID       make ~/Applications/<Game>.app for one game
     corkscrew app NAME                  make Corkscrew.app, which starts Steam in a bottle
     corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
-                                        engine, steam_args, env.NAME, exe.APPID, args.APPID
+                                        engine, steam_args, env.NAME, exe.APPID, args.APPID,
+                                        game.APPID.renderer, game.APPID.env.NAME
+    corkscrew unset NAME KEY            remove a setting
     corkscrew kill NAME
 
 Everything lives under `~/Library/Application Support/Corkscrew`:
@@ -46,5 +48,19 @@ its real program and `launch` and shortcuts use that, with Steam started first:
 
 Unreal games need their project name as the first argument, as their launcher
 would pass it.
+
+## Settings for one game
+
+`game.APPID.renderer` and `game.APPID.env.NAME` override the bottle's renderer
+and environment for one game:
+
+    corkscrew set games game.3669620.renderer dxmt
+    corkscrew set games game.3669620.env.DXMT_METALFX_SPATIAL_SWAPCHAIN 1
+    corkscrew unset games game.3669620.renderer
+
+They apply only to a game that has `exe.APPID` set, because corkscrew then
+starts the game itself. A game that Steam starts inherits Steam's settings.
+The Wine build and msync are per bottle: everything in a bottle shares one
+Wine server.
 
 Licence: MIT (see LICENSE). That covers corkscrew only, not the Wine, Steam or Apple pieces it drives.
