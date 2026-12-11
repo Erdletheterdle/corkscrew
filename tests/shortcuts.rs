@@ -529,15 +529,15 @@ fn failed_native_build_leaves_a_plain_app_on_the_plain_path() {
 }
 
 // An icon that starts its game itself, with Steam already up: it says so when
-// that Steam isn't in a live Corkscrew.app (started some other way, or the
-// app died under it), and says nothing when it is.
+// no live Corkscrew.app is known to host that Steam (started some other way,
+// or the app died under it), and says nothing when one is.
 #[test]
 fn warm_icon_reports_steam_outside_the_host_app() {
     let f = Fixture::with_apps("warmout");
     f.write("bottles/test/corkscrew.conf", "engine=fixture\nexe.42=C:\\Game.exe\n");
     success(f.cli(&["shortcut", "test", "42"]));
     let icon = f.app().join("Contents/MacOS/launch");
-    let note = "already running outside Corkscrew.app";
+    let note = "could not confirm a live host for Steam in 'test'";
     f.write("running", "");
     let out = f.apps(&icon).output().unwrap();
     assert!(out.status.success());
@@ -547,7 +547,11 @@ fn warm_icon_reports_steam_outside_the_host_app() {
     // A marker left by an app that died: its process isn't a waiting corkscrew.
     f.write("bottles/test/steam-app", &format!("{}\n1\n", f.0.join("Applications/Corkscrew.app").display()));
     f.write("tools/ps", "#!/bin/sh\ncase \"$*\" in *-p*) echo launchd ;; *) echo \"59:00 $CORKSCREW_ROOT/bottles/test/drive_c/Program Files (x86)/Steam/steam.exe\" ;; esac\n");
+    fs::remove_file(f.0.join("last-game")).unwrap();
     let out = f.apps(&icon).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let game = f.read("last-game");
+    assert!(game.contains("/Test Game.app/Contents/MacOS/wine\n42\nC:\\Game.exe\n"), "{game}");
     assert!(String::from_utf8_lossy(&out.stderr).contains(note), "{}", String::from_utf8_lossy(&out.stderr));
     fs::remove_file(f.0.join("running")).unwrap();
     fs::remove_file(f.0.join("bottles/test/steam-app")).unwrap();

@@ -477,11 +477,13 @@ fn host_app(b: &Bottle) -> Option<PathBuf> {
     }
 }
 
-/// Says so when Steam is running but not in a live Corkscrew.app: started some
-/// other way, or left behind by an app that died.
+/// Says so when Steam is running and no live Corkscrew.app is known to have
+/// started it: started some other way, or left behind by an app that died.
+/// Which loader that Steam uses isn't known then, so nothing is claimed
+/// about it.
 fn note_unhosted(b: &Bottle) {
     if steam_app_loader(b).is_none() && opener().is_some() {
-        note(&format!("Steam in '{}' is already running outside Corkscrew.app, so games it starts get no Game Mode; quit Steam and start again", b.name));
+        note(&format!("Corkscrew could not confirm a live host for Steam in '{}'. For Game Mode when using the Play button, quit Steam and reopen Corkscrew.app", b.name));
     }
 }
 
@@ -685,8 +687,9 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
             start_steam(b, &["-silent".to_string()])?;
         }
     } else {
-        // This game still runs from the shortcut's loader; one started later
-        // from Steam's own window wouldn't be in any app.
+        // This game runs from the shortcut's loader either way. Whether one
+        // started later from Steam's own window gets Game Mode can't be told
+        // without a live host, so say how to be sure.
         note_unhosted(b);
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
