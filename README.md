@@ -53,8 +53,11 @@ Warhammer Survivors activated Game Mode in exclusive full screen on macOS
 - The same icon with Steam already running through Corkscrew.app. In this
   case Corkscrew uses the host app's Wine loader.
 
-For Steam's Play button, start Steam through Corkscrew.app. The terminal
-command `corkscrew steam NAME` starts Steam outside the bundle.
+The terminal commands use the same apps. `corkscrew steam NAME` opens
+Corkscrew.app, and `corkscrew launch NAME APPID` opens the game's icon (for a
+game with `exe.APPID`) or Corkscrew.app first (for a game Steam starts). An
+app that isn't there yet is made. A game run as the terminal's own process
+would get no Game Mode.
 
 Boltgun 2 also activated Game Mode through Steam's Play button and through
 its direct-launch icon with Steam already open. In lock-screen tests, Game

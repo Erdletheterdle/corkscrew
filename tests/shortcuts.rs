@@ -230,3 +230,41 @@ esac
     assert!(String::from_utf8_lossy(&refused.stderr).contains("quit Steam"));
     assert!(!last_game.exists());
 }
+
+// Under a custom root the user's real apps are neither used nor made, even
+// one that looks like this bottle's Steam host.
+#[test]
+fn custom_root_ignores_installed_apps() {
+    let f = Fixture::new("isolated");
+    fs::write(
+        f.engine().join("bin/wine"),
+        "#!/bin/sh\nprintf '%s\\n' \"$0\" > \"$CORKSCREW_ROOT/last-run\"\n",
+    )
+    .unwrap();
+    f.write("tools/ps", "#!/bin/sh\nexit 0\n");
+    fs::set_permissions(f.0.join("tools/ps"), fs::Permissions::from_mode(0o755)).unwrap();
+    let host = "Applications/Corkscrew.app/Contents";
+    f.write(
+        &format!("{host}/Resources/corkscrew-launch"),
+        "/nowhere/corkscrew\nsteam\ntest\n--wait\n",
+    );
+    f.write(&format!("{host}/MacOS/wine"), "#!/bin/sh\nexit 1\n");
+    success(
+        f.command(Path::new(env!("CARGO_BIN_EXE_corkscrew")))
+            .args(["steam", "test"])
+            .output()
+            .unwrap(),
+    );
+    let record = f.0.join("last-run");
+    for _ in 0..50 {
+        if record.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(
+        fs::read_to_string(&record).unwrap().trim(),
+        f.engine().join("bin/wine").display().to_string()
+    );
+    assert!(!f.app().exists());
+}
