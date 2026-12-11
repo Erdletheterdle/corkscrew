@@ -192,8 +192,7 @@ fn wine_cmd_at(exe: PathBuf, prefix: &Path, conf: &BTreeMap<String, String>) -> 
         return Err(format!("Wine build missing: {}", exe.display()));
     }
     let mut c = Command::new(exe);
-    c.envs(wine_env(prefix, conf, &template_contents()?));
-    Ok(c)
+    c.envs(wine_env(prefix, conf, &template_contents()?));    Ok(c)
 }
 
 fn run_wait(mut c: Command) -> Res<i32> {
@@ -393,15 +392,41 @@ fn cmd_steam(name: &str, install: bool) -> Res<i32> {
     Ok(0)
 }
 
+/// What Corkscrew.app runs: start Steam from the app's own copy of the Wine
+/// loader, so macOS counts Steam and the games it starts as that app, and
+/// stay until Steam quits, because macOS stops everything an app started
+/// once the app's own process ends.
+fn cmd_steam_wait(name: &str) -> Res<i32> {
+    let b = Bottle::open(name)?;
+    start_steam_from(&b, &[], own_loader().unwrap_or_else(|| b.engine().join("bin/wine")))?;
+    let second = std::time::Duration::from_secs(1);
+    for _ in 0..60 {
+        if steam_running(&b) {
+            break;
+        }
+        std::thread::sleep(second);
+    }
+    while steam_running(&b) {
+        std::thread::sleep(second);
+    }
+    Ok(0)
+}
+
 /// Start steam.exe in the bottle with extra arguments. If Steam is already
 /// running there, it hands the arguments to the running copy.
 fn start_steam(b: &Bottle, extra: &[String]) -> Res<()> {
+    start_steam_from(b, extra, b.engine().join("bin/wine"))
+}
+
+/// `start_steam` with the Wine loader to run it from.
+fn start_steam_from(b: &Bottle, extra: &[String], loader: PathBuf) -> Res<()> {
     let steam = b.dir.join(STEAM_EXE);
     if !steam.is_file() {
         return Err(format!("Steam isn't in '{}' (try: corkscrew steam {} --install)", b.name, b.name));
     }
     let log = fs::OpenOptions::new().create(true).append(true).open(b.dir.join("corkscrew.log")).map_err(|e| e.to_string())?;
-    let mut c = wine_cmd(&b.engine(), &b.dir, &b.conf, "wine")?;
+    let mut c = wine_cmd_at(loader, &b.dir, &b.conf)?;
+    c.env_remove(SHORTCUT_ENV);
     c.arg(&steam).args(b.get("steam_args", "").split_whitespace()).args(extra);
     c.stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     c.spawn().map_err(|e| format!("couldn't start Steam: {e}"))?;
@@ -482,8 +507,7 @@ fn launch_direct(b: &Bottle, appid: &str, win_exe: &str) -> Res<()> {
     // Started from a shortcut, run the shortcut's own copy of the Wine loader:
     // macOS only counts the game as that app (Game Mode needs it) when the
     // running program is inside the app.
-    let own = std::env::var_os(SHORTCUT_ENV).map(|app| Path::new(&app).join("Contents/MacOS/wine")).filter(|p| p.is_file());
-    let mut c = wine_cmd_at(own.unwrap_or_else(|| b.engine().join("bin/wine")), &b.dir, &game_conf(&b.conf, appid))?;
+    let mut c = wine_cmd_at(own_loader().unwrap_or_else(|| b.engine().join("bin/wine")), &b.dir, &game_conf(&b.conf, appid))?;
     c.env_remove(SHORTCUT_ENV);
     // The Windows path, not the Mac one: given the Mac path Wine runs the game
     // from its Z: drive, and Unreal games then exit at once.
@@ -545,7 +569,7 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
     let has_icon = shortcut_icon(&b, appid, &app);
     // The bottle name and app id are checked to be shell-safe.
     write_app(&app, game, &format!("{name}.{appid}"), has_icon, true, &format!("exec {} launch {name} {appid}\n", me_quoted()?))?;
-    if let Err(e) = shortcut_programs(&b, &app, name, appid) {
+    if let Err(e) = shortcut_programs(&b, &app, &["launch", name, appid]) {
         eprintln!("note: {e}; the shortcut works, but macOS won't see it as a game");
     }
     println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
@@ -554,9 +578,14 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
 
 /// Set by a shortcut's launcher: the shortcut's `.app` folder.
 const SHORTCUT_ENV: &str = "CORKSCREW_SHORTCUT";
-/// In a shortcut's `Contents/Resources`: this program's path, the bottle and
-/// the app id, one per line.
+/// In a shortcut's `Contents/Resources`: this program's path, then the
+/// arguments to run it with, one per line.
 const SHORTCUT_FILE: &str = "corkscrew-launch";
+
+/// The Wine loader inside the shortcut that started this program, if any.
+fn own_loader() -> Option<PathBuf> {
+    std::env::var_os(SHORTCUT_ENV).map(|app| Path::new(&app).join("Contents/MacOS/wine")).filter(|p| p.is_file())
+}
 
 /// Make a shortcut a real program instead of a shell script. macOS lists an
 /// app as a game only when its launcher is a compiled program, and counts the
@@ -564,19 +593,48 @@ const SHORTCUT_FILE: &str = "corkscrew-launch";
 /// launcher becomes a copy of corkscrew (see `shortcut_stub`), and the bundle
 /// gets its own copy of the Wine loader, with links to the engine's folders
 /// that the loader looks for beside itself.
-fn shortcut_programs(b: &Bottle, app: &Path, name: &str, appid: &str) -> Res<()> {
+fn shortcut_programs(b: &Bottle, app: &Path, args: &[&str]) -> Res<()> {
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let contents = app.join("Contents");
     let err = |what: &str, e: std::io::Error| format!("couldn't set up {what} in the shortcut: {e}");
     fs::create_dir_all(contents.join("Resources")).map_err(|e| err("Resources", e))?;
-    fs::write(contents.join("Resources").join(SHORTCUT_FILE), format!("{}\n{name}\n{appid}\n", me.display())).map_err(|e| err("the launch file", e))?;
+    fs::write(contents.join("Resources").join(SHORTCUT_FILE), format!("{}\n{}\n", me.display(), args.join("\n"))).map_err(|e| err("the launch file", e))?;
     let engine = b.engine();
+    use std::os::unix::fs::symlink;
     fs::copy(engine.join("bin/wine"), contents.join("MacOS/wine")).map_err(|e| err("Wine", e))?;
-    for dir in ["lib", "share"] {
-        let link = contents.join(dir);
-        let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(engine.join(dir), &link).map_err(|e| err(dir, e))?;
+    let share = contents.join("share");
+    let _ = fs::remove_file(&share);
+    symlink(engine.join("share"), &share).map_err(|e| err("share", e))?;
+    // Wine starts further programs (Steam's games) with the loader it finds
+    // from where ntdll.so really is: ../../../bin/wine. So Wine's own Unix
+    // libraries are really here (hard links, which take no space; the others
+    // load ntdll.so from beside themselves, and a second copy of it crashes),
+    // `bin` leads back to MacOS, and the Windows libraries are linked.
+    let lib = contents.join("lib");
+    if lib.is_symlink() {
+        let _ = fs::remove_file(&lib);
+    } else if lib.exists() {
+        fs::remove_dir_all(&lib).map_err(|e| err("lib", e))?;
     }
+    let unix = lib.join("wine/x86_64-unix");
+    fs::create_dir_all(&unix).map_err(|e| err("lib", e))?;
+    for dir in read_dir(&engine.join("lib/wine"))? {
+        if file_name(&dir) != "x86_64-unix" {
+            symlink(&dir, lib.join("wine").join(file_name(&dir))).map_err(|e| err("lib", e))?;
+            continue;
+        }
+        for f in read_dir(&dir)? {
+            let to = unix.join(file_name(&f));
+            fs::hard_link(&f, &to).or_else(|_| fs::copy(&f, &to).map(|_| ())).map_err(|e| err("lib", e))?;
+        }
+    }
+    let bin = contents.join("bin");
+    let _ = fs::remove_file(&bin);
+    symlink("MacOS", &bin).map_err(|e| err("bin", e))?;
+    // Wine looks for its server beside the loader.
+    let server = contents.join("MacOS/wineserver");
+    let _ = fs::remove_file(&server);
+    symlink(engine.join("bin/wineserver"), &server).map_err(|e| err("wineserver", e))?;
     // Last, so a failure above leaves the working shell-script launcher.
     let launcher = contents.join("MacOS/launch");
     let _ = fs::remove_file(&launcher);
@@ -592,9 +650,9 @@ fn shortcut_stub() {
     let Some(app) = me.parent().filter(|p| p.ends_with("Contents/MacOS")).and_then(|p| p.parent()).and_then(|p| p.parent()) else { return };
     let Ok(text) = fs::read_to_string(app.join("Contents/Resources").join(SHORTCUT_FILE)) else { return };
     let mut lines = text.lines();
-    let (Some(real), Some(name), Some(appid)) = (lines.next(), lines.next(), lines.next()) else { return };
+    let Some(real) = lines.next() else { return };
     use std::os::unix::process::CommandExt;
-    let e = Command::new(real).args(["launch", name, appid]).env(SHORTCUT_ENV, app).exec();
+    let e = Command::new(real).args(lines).env(SHORTCUT_ENV, app).exec();
     eprintln!("corkscrew: couldn't start {real}: {e}");
     exit(1);
 }
@@ -631,7 +689,7 @@ fn write_app(app: &Path, title: &str, id: &str, has_icon: bool, is_game: bool, s
 /// Make `Corkscrew.app`, which starts Steam in one bottle: in `/Applications`,
 /// or `~/Applications` when that one can't be written.
 fn cmd_app(name: &str) -> Res<i32> {
-    Bottle::open(name)?;
+    let b = Bottle::open(name)?;
     let home = std::env::var("HOME").map_err(|e| e.to_string())?;
     let mut app = PathBuf::from("/Applications/Corkscrew.app");
     if fs::create_dir_all(app.join("Contents/Resources")).is_err() {
@@ -645,7 +703,11 @@ fn cmd_app(name: &str) -> Res<i32> {
         "{me} steam {name}\nup() {{ ps ax -o command= | grep -q '[S]team/steam.exe'; }}\nn=0; until up || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done\nwhile up; do sleep 1; done\n",
         me = me_quoted()?,
     );
-    write_app(&app, "Corkscrew", "app", true, false, &script)?;
+    // Marked as a game so Game Mode can come on for games started from Steam.
+    write_app(&app, "Corkscrew", "app", true, true, &script)?;
+    if let Err(e) = shortcut_programs(&b, &app, &["steam", name, "--wait"]) {
+        eprintln!("note: {e}; the app works, but macOS won't see its games as games");
+    }
     println!("made {} (starts Steam in '{name}')", app.display());
     Ok(0)
 }
@@ -723,6 +785,7 @@ fn main() {
         ["set", name, key, value] => cmd_set(name, key, value),
         ["unset", name, key] => cmd_unset(name, key),
         ["steam", name, "--install"] => cmd_steam(name, true),
+        ["steam", name, "--wait"] => cmd_steam_wait(name),
         ["steam", name] => cmd_steam(name, false),
         ["games", name] => cmd_games(name),
         ["launch", name, appid] => cmd_launch(name, appid),
