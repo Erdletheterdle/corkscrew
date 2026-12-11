@@ -38,6 +38,39 @@ Not done yet: a window, downloading the pieces itself.
 
 corkscrew does not include or distribute Wine, Steam or Apple's D3DMetal.
 
+## Game Mode
+
+`corkscrew shortcut` and `corkscrew app` build app bundles that macOS can
+recognize as games. The launcher hands control to the installed Corkscrew.
+Each bundle has its own Wine loader and hard links to the engine's Unix
+libraries, with copies used where hard links are unavailable.
+
+Warhammer Survivors activated Game Mode in exclusive full screen on macOS
+27.2 through these launch paths.
+
+- Steam's Play button with Steam opened through Corkscrew.app.
+- The game's direct-launch icon with Steam closed.
+- The same icon with Steam already running through Corkscrew.app. In this
+  case Corkscrew uses the host app's Wine loader.
+
+For Steam's Play button, start Steam through Corkscrew.app. The terminal
+command `corkscrew steam NAME` starts Steam outside the bundle.
+
+If Game Mode shows Off after locking the screen or switching apps, bring
+the game to the front and return to macOS full screen. On macOS 26 or later,
+press Command-Esc and check **Settings → Game Mode**. macOS remembers a
+manual Off setting for that game. [Apple's Game Mode guide](https://support.apple.com/en-us/105118)
+
+For the Metal HUD, use `corkscrew set NAME env.MTL_HUD_ENABLED 1` before
+starting the game. DXMT showed a Game Mode line in the tested setup.
+D3DMetal users can also inspect the system-wide notification state.
+
+    notifyutil -g com.apple.system.game_mode_status_changed
+
+On the test Mac a value of 1 accompanied an active session. This flag is
+undocumented and does not identify the game. Use the Game Overlay to check
+the foreground game.
+
 ## Updating shortcuts
 
 Keep the installed Corkscrew binary at the path you used to create your apps.
