@@ -12,6 +12,7 @@ It drives Sikarugir's free Wine build and helper libraries; it does not bundle t
     corkscrew games NAME                list the Steam games installed in a bottle
     corkscrew launch NAME APPID         start one game (starts Steam if needed)
     corkscrew shortcut NAME APPID       make ~/Applications/<Game>.app for one game
+    corkscrew app NAME                  make Corkscrew.app, which starts Steam in a bottle
     corkscrew set NAME KEY VALUE        renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME, exe.APPID, args.APPID
     corkscrew kill NAME

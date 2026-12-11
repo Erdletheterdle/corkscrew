@@ -486,28 +486,60 @@ fn cmd_shortcut(name: &str, appid: &str) -> Res<i32> {
         return Err(format!("no installed game with app id '{appid}' in '{name}' (see: corkscrew games {name})"));
     };
     let home = std::env::var("HOME").map_err(|e| e.to_string())?;
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let app = Path::new(&home).join("Applications").join(format!("{}.app", app_file_name(game)));
-    let macos = app.join("Contents/MacOS");
-    fs::create_dir_all(&macos).map_err(|e| e.to_string())?;
+    fs::create_dir_all(app.join("Contents")).map_err(|e| e.to_string())?;
     let has_icon = shortcut_icon(&b, appid, &app);
+    // The bottle name and app id are checked to be shell-safe.
+    write_app(&app, game, &format!("{name}.{appid}"), has_icon, &format!("exec {} launch {name} {appid}\n", me_quoted()?))?;
+    println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
+    Ok(0)
+}
+
+/// This program's own path, in single quotes for a shell script.
+fn me_quoted() -> Res<String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(format!("'{}'", me.display().to_string().replace('\'', "'\\''")))
+}
+
+/// Fill in an app bundle: `Info.plist` and a `launch` shell script with the
+/// given body. `has_icon` says `Contents/Resources/AppIcon.icns` is there.
+fn write_app(app: &Path, title: &str, id: &str, has_icon: bool, script: &str) -> Res<()> {
+    let macos = app.join("Contents/MacOS");
+    fs::create_dir_all(&macos).map_err(|e| format!("can't make {}: {e}", app.display()))?;
     let plist = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{bottle}.{appid}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n{icon}</dict></plist>\n",
-        n = xml_escape(game),
-        bottle = name,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>{n}</string>\n<key>CFBundleExecutable</key><string>launch</string>\n<key>CFBundleIdentifier</key><string>local.corkscrew.{id}</string>\n<key>CFBundlePackageType</key><string>APPL</string>\n<key>CFBundleVersion</key><string>1</string>\n{icon}</dict></plist>\n",
+        n = xml_escape(title),
         icon = if has_icon { "<key>CFBundleIconFile</key><string>AppIcon</string>\n" } else { "" },
     );
     fs::write(app.join("Contents/Info.plist"), plist).map_err(|e| e.to_string())?;
-    // The bottle name and app id are checked to be shell-safe; the tool's own
-    // path goes in single quotes.
-    let script = format!("#!/bin/sh\nexec '{}' launch {name} {appid}\n", me.display().to_string().replace('\'', "'\\''"));
     let launcher = macos.join("launch");
-    fs::write(&launcher, script).map_err(|e| e.to_string())?;
+    fs::write(&launcher, format!("#!/bin/sh\n{script}")).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     // Finder keeps the old icon until the app's date changes.
-    let _ = Command::new("touch").arg(&app).status();
-    println!("made {}{}", app.display(), if has_icon { "" } else { " (no Steam icon found for it)" });
+    let _ = Command::new("touch").arg(app).status();
+    Ok(())
+}
+
+/// Make `Corkscrew.app`, which starts Steam in one bottle: in `/Applications`,
+/// or `~/Applications` when that one can't be written.
+fn cmd_app(name: &str) -> Res<i32> {
+    Bottle::open(name)?;
+    let home = std::env::var("HOME").map_err(|e| e.to_string())?;
+    let mut app = PathBuf::from("/Applications/Corkscrew.app");
+    if fs::create_dir_all(app.join("Contents/Resources")).is_err() {
+        app = Path::new(&home).join("Applications/Corkscrew.app");
+        fs::create_dir_all(app.join("Contents/Resources")).map_err(|e| format!("can't make {}: {e}", app.display()))?;
+    }
+    fs::write(app.join("Contents/Resources/AppIcon.icns"), include_bytes!("../assets/corkscrew.icns")).map_err(|e| e.to_string())?;
+    // macOS stops everything an app started as soon as its script ends, so
+    // the script waits for Steam to come up and then for it to quit.
+    let script = format!(
+        "{me} steam {name}\nup() {{ ps ax -o command= | grep -q '[S]team/steam.exe'; }}\nn=0; until up || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done\nwhile up; do sleep 5; done\n",
+        me = me_quoted()?,
+    );
+    write_app(&app, "Corkscrew", "app", true, &script)?;
+    println!("made {} (starts Steam in '{name}')", app.display());
     Ok(0)
 }
 
@@ -562,6 +594,7 @@ const USAGE: &str = "corkscrew: Wine bottles on Apple Silicon
   corkscrew games NAME                  list the Steam games installed in a bottle
   corkscrew launch NAME APPID           start one game (starts Steam if needed)
   corkscrew shortcut NAME APPID         make ~/Applications/<Game>.app for one game
+  corkscrew app NAME                    make Corkscrew.app, which starts Steam in a bottle
   corkscrew set NAME KEY VALUE          renderer (wined3d|dxmt|dxvk|d3dmetal), msync (on|off),
                                         engine, steam_args, env.NAME,
                                         exe.APPID (start that game from this program),
@@ -582,6 +615,7 @@ fn main() {
         ["games", name] => cmd_games(name),
         ["launch", name, appid] => cmd_launch(name, appid),
         ["shortcut", name, appid] => cmd_shortcut(name, appid),
+        ["app", name] => cmd_app(name),
         ["kill", name] => cmd_kill(name),
         _ => {
             eprintln!("{USAGE}");
