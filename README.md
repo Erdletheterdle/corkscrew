@@ -56,7 +56,12 @@ Warhammer Survivors activated Game Mode in exclusive full screen on macOS
 For Steam's Play button, start Steam through Corkscrew.app. The terminal
 command `corkscrew steam NAME` starts Steam outside the bundle.
 
-If Game Mode shows Off after locking the screen or switching apps, bring
+Boltgun 2 also activated Game Mode through Steam's Play button and through
+its direct-launch icon with Steam already open. In lock-screen tests, Game
+Mode resumed automatically after unlock for Boltgun 2 with D3DMetal and
+Warhammer Survivors with DXMT.
+
+If Game Mode stays off after unlocking or switching apps, bring
 the game to the front and return to macOS full screen. On macOS 26 or later,
 press Command-Esc and check **Settings → Game Mode**. macOS remembers a
 manual Off setting for that game. [Apple's Game Mode guide](https://support.apple.com/en-us/105118)
@@ -69,7 +74,10 @@ D3DMetal users can also inspect the system-wide notification state.
 
 On the test Mac a value of 1 accompanied an active session. This flag is
 undocumented and does not identify the game. Use the Game Overlay to check
-the foreground game.
+the foreground game. To see when macOS paused or resumed Game Mode, read
+the policy log after returning to the game.
+
+    /usr/bin/log show --last 5m --style compact --info --predicate 'process == "gamepolicyd" AND (eventMessage CONTAINS "Game mode status is now" OR eventMessage CONTAINS "Game mode disabled")'
 
 ## Updating shortcuts
 
