@@ -535,7 +535,7 @@ fn cmd_app(name: &str) -> Res<i32> {
     // macOS stops everything an app started as soon as its script ends, so
     // the script waits for Steam to come up and then for it to quit.
     let script = format!(
-        "{me} steam {name}\nup() {{ ps ax -o command= | grep -q '[S]team/steam.exe'; }}\nn=0; until up || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done\nwhile up; do sleep 5; done\n",
+        "{me} steam {name}\nup() {{ ps ax -o command= | grep -q '[S]team/steam.exe'; }}\nn=0; until up || [ $n -ge 60 ]; do sleep 1; n=$((n+1)); done\nwhile up; do sleep 1; done\n",
         me = me_quoted()?,
     );
     write_app(&app, "Corkscrew", "app", true, &script)?;
