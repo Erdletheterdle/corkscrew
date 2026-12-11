@@ -449,6 +449,11 @@ fn check_running_host(b: &Bottle) -> Res<()> {
     if let Some(loader) = steam_app_loader(b) {
         let app = loader.ancestors().nth(3).ok_or("invalid Steam host path")?;
         if fs::read_to_string(app.join(STAMP)).ok() != Some(engine_stamp::snapshot(&b.engine())?) {
+            if std::env::var_os(SHORTCUT_ENV).is_some() {
+                let _ = Command::new("/usr/bin/osascript")
+                    .args(["-e", r#"display notification "Quit Steam and reopen Corkscrew.app to refresh Wine." with title "Corkscrew""#])
+                    .output();
+            }
             return Err(format!("quit Steam in '{}' and reopen {} to refresh Wine before launching a game", b.name, app.display()));
         }
     }
