@@ -31,11 +31,24 @@ Everything lives under `~/Library/Application Support/Corkscrew`:
 - `bottles/NAME`: one Wine prefix per bottle, with `corkscrew.conf` (key=value).
 - `cache/SteamSetup.exe`: Valve's installer.
 
-Needs Rosetta 2. Build: `cargo build --release`; tests: `cargo test`.
+Building requires Rust 1.89 or newer. Run `cargo test` and `cargo build --release`.
+Running Wine on Apple Silicon requires Rosetta 2.
 
 Not done yet: a window, downloading the pieces itself.
 
 corkscrew does not include or distribute Wine, Steam or Apple's D3DMetal.
+
+## Updating shortcuts
+
+Keep the installed Corkscrew binary at the path you used to create your apps.
+After updating Wine or selecting a different engine for a bottle, quit Steam
+and reopen Corkscrew.app or a game icon. Compiled shortcuts, including older
+ones, refresh their Wine files on launch. The app path, icon and bottle
+settings stay the same. For an older shell-script shortcut, rerun
+`corkscrew shortcut NAME APPID` or `corkscrew app NAME` once.
+
+Rebuilds swap complete bundles. If an older Corkscrew update was interrupted
+and the app is missing, run its creation command again to restore the backup.
 
 ## Games whose launcher fails
 
@@ -48,6 +61,11 @@ its real program and `launch` and shortcuts use that, with Steam started first:
 
 Unreal games need their project name as the first argument, as their launcher
 would pass it.
+
+During a direct launch Corkscrew waits for Steam sign-in. After two minutes
+the terminal or game shortcut offers Retry, Launch anyway (for offline play),
+and Cancel. Unattended terminal launches continue after the timeout. The
+bottle's `corkscrew.log` records the wait and timeout.
 
 ## Settings for one game
 
